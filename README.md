@@ -9,12 +9,12 @@ printf 'JWT_SECRET=%s\nBASE_URL=https://sync.example.org\n' "$(openssl rand -hex
 chmod 600 .env
 docker run -d --name kotatsu-sync --restart unless-stopped \
   --env-file .env -p 127.0.0.1:8080:8080 \
-  -v kotatsu-sync-data:/data ghcr.io/thelastofcats/kotatsu-sync:v1.0.1
+  -v kotatsu-sync-data:/data ghcr.io/thelastofcats/kotatsu-sync:v1.1.0
 curl -fsS http://127.0.0.1:8080/ # Alive
 curl -fsS http://127.0.0.1:8080/healthz # ok (also checks the database)
 ```
 
-GitHub Actions builds `linux/amd64` and `linux/arm64` images. On `master` it publishes `ghcr.io/thelastofcats/kotatsu-sync:latest` (also tagged `master`); a Git tag such as `v1.0.1` publishes the matching image tag. Published images also get a `sha-<commit>` tag and build provenance. To build locally instead, run `docker build -t kotatsu-sync:local .` and use that image in `docker run`.
+GitHub Actions builds `linux/amd64` and `linux/arm64` images. On `master` it publishes `ghcr.io/thelastofcats/kotatsu-sync:latest` (also tagged `master`); a Git tag such as `v1.1.0` publishes the matching image tag. Published images also get a `sha-<commit>` tag and build provenance. To build locally instead, run `docker build -t kotatsu-sync:local .` and use that image in `docker run`.
 
 Put it behind an HTTPS reverse proxy. `BASE_URL` is the public origin used in password-reset links and must be an `http://` or `https://` URL. Keep the signing secret (`JWT_SECRET`, at least 32 bytes) and database volume across releases; back up SQLite with its online backup API (or `sqlite3 .backup`), not by copying just the main file while the server is running. An existing bind-mounted directory must be writable by container UID/GID `65532`. The container image runs a Docker `HEALTHCHECK` against `/healthz`.
 
@@ -49,8 +49,8 @@ The service is distributed under the [GNU GPL v3](LICENSE).
 Verify release provenance with the GitHub CLI:
 
 ```sh
-gh attestation verify oci://ghcr.io/thelastofcats/kotatsu-sync:v1.0.1 \
-  --repo theLastOfCats/kotatsu-sync --source-ref refs/tags/v1.0.1
+gh attestation verify oci://ghcr.io/thelastofcats/kotatsu-sync:v1.1.0 \
+  --repo theLastOfCats/kotatsu-sync --source-ref refs/tags/v1.1.0
 gh attestation verify ./kotatsu-sync-linux-amd64 \
   --repo theLastOfCats/kotatsu-sync --signer-workflow theLastOfCats/kotatsu-sync/.github/workflows/image.yml
 ```
