@@ -81,6 +81,8 @@ jobs:
           persist-credentials: false
       - name: Install build tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
+      - name: Install rustfmt and clippy
+        run: rustup component add rustfmt clippy
       - name: Check formatting
         run: cargo fmt --check
       - name: Run clippy

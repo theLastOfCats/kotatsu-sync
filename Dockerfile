@@ -13,14 +13,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 COPY src ./src
 COPY templates ./templates
 # COPY preserves checkout mtimes, which can predate the dummy build above
-# and make cargo treat the dummy binary as fresh. Drop this crate's
-# fingerprint and artifacts so the real sources always recompile here;
-# dependency artifacts stay cached.
+# and make cargo treat the dummy binary as fresh. `cargo clean -p` drops
+# this crate's fingerprint and artifacts so the real sources always
+# recompile here; dependency artifacts stay cached. The size assert
+# guards against ever shipping the dummy binary again.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    rm -rf target/release/.fingerprint/kotatsu-sync-* \
-        target/release/deps/kotatsu_sync-* \
-        target/release/kotatsu-sync target/release/kotatsu-sync.d \
-    && cargo build --locked --release
+    cargo clean -p kotatsu-sync --release \
+    && cargo build --locked --release \
+    && test "$(stat -c%s target/release/kotatsu-sync)" -gt 5000000
 
 FROM mirror.gcr.io/library/debian:trixie-slim
 LABEL org.opencontainers.image.source="https://github.com/theLastOfCats/kotatsu-sync"
