@@ -2,6 +2,7 @@ mod auth;
 mod config;
 mod db;
 mod db_migrate;
+mod legacy_import;
 mod sync;
 
 use axum::{
@@ -361,13 +362,18 @@ async fn normalize_path(mut request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-const USAGE: &str = "usage: kotatsu-sync [--healthcheck | --help | migrate-db [--replace] <source-url> <target-url>]";
+const USAGE: &str = "usage: kotatsu-sync [--healthcheck | --help | migrate-db [--replace] <source-url> <target-url> | migrate-legacy [--replace] <legacy-mysql-url> <target-url>]";
 
 enum Command {
     Serve,
     Healthcheck,
     Help,
     MigrateDb {
+        source: String,
+        target: String,
+        replace: bool,
+    },
+    LegacyImport {
         source: String,
         target: String,
         replace: bool,
@@ -380,7 +386,7 @@ fn parse_command(args: &[String]) -> std::io::Result<Command> {
         [] => Ok(Command::Serve),
         [flag] if flag == "--healthcheck" => Ok(Command::Healthcheck),
         [flag] if flag == "--help" || flag == "-h" => Ok(Command::Help),
-        [command, tail @ ..] if command == "migrate-db" => {
+        [command, tail @ ..] if command == "migrate-db" || command == "migrate-legacy" => {
             let mut replace = false;
             let mut positional = Vec::new();
             for arg in tail {
@@ -399,11 +405,19 @@ fn parse_command(args: &[String]) -> std::io::Result<Command> {
             if positional.len() != 2 {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, USAGE));
             }
-            Ok(Command::MigrateDb {
-                source: positional[0].clone(),
-                target: positional[1].clone(),
-                replace,
-            })
+            if command == "migrate-legacy" {
+                Ok(Command::LegacyImport {
+                    source: positional[0].clone(),
+                    target: positional[1].clone(),
+                    replace,
+                })
+            } else {
+                Ok(Command::MigrateDb {
+                    source: positional[0].clone(),
+                    target: positional[1].clone(),
+                    replace,
+                })
+            }
         }
         [other, ..] => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -422,21 +436,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{USAGE}");
             return Ok(());
         }
-        Command::Serve | Command::MigrateDb { .. } => {}
+        Command::Serve | Command::MigrateDb { .. } | Command::LegacyImport { .. } => {}
     }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    if let Command::MigrateDb {
-        source,
-        target,
-        replace,
-    } = command
-    {
-        db_migrate::run(&source, &target, replace).await?;
-        return Ok(());
+    match command {
+        Command::MigrateDb {
+            source,
+            target,
+            replace,
+        } => {
+            db_migrate::run(&source, &target, replace).await?;
+            return Ok(());
+        }
+        Command::LegacyImport {
+            source,
+            target,
+            replace,
+        } => {
+            legacy_import::run(&source, &target, replace).await?;
+            return Ok(());
+        }
+        Command::Serve => {}
+        Command::Healthcheck | Command::Help => unreachable!("handled above"),
     }
     let config = config::Config::from_env()?;
     let mailer = auth::Mailer::new(&config.mail)?;
@@ -495,6 +520,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) static MYSQL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -627,6 +655,16 @@ mod tests {
             ]))
             .expect("migrate"),
             Command::MigrateDb { replace: true, .. }
+        ));
+        assert!(matches!(
+            parse_command(&args(&[
+                "kotatsu-sync",
+                "migrate-legacy",
+                "mysql://legacy/db",
+                "target.sqlite"
+            ]))
+            .expect("legacy"),
+            Command::LegacyImport { replace: false, .. }
         ));
     }
 }

@@ -4,13 +4,13 @@ use std::str::FromStr;
 use sqlx::any::AnyArguments;
 use sqlx::query::Query;
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{Any, AssertSqlSafe, Connection, Row, Transaction};
+use sqlx::{Any, AnyPool, AssertSqlSafe, Connection, Row, Transaction};
 
-type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
+pub(crate) type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
 const BATCH: usize = 200;
 
-enum Param {
+pub(crate) enum Param {
     I64(i64),
     Text(String),
     NullI64,
@@ -29,7 +29,7 @@ fn bind_param<'q>(
     }
 }
 
-async fn insert_rows(
+pub(crate) async fn insert_rows(
     tx: &mut Transaction<'_, Any>,
     dialect: &str,
     table: &str,
@@ -127,6 +127,65 @@ fn same_sqlite_file(source: &str, target: &str) -> bool {
     }
 }
 
+pub(crate) async fn prepare_target<'a>(
+    dst: &'a AnyPool,
+    _dialect: &str,
+    replace: bool,
+) -> Result<Transaction<'a, Any>> {
+    let mut tx = dst.begin().await?;
+    if replace {
+        for table in [
+            "sync_favourites",
+            "sync_history",
+            "sync_categories",
+            "sync_meta",
+            "sync_manga_tags",
+            "sync_tags",
+            "sync_manga",
+            "users",
+        ] {
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table}")))
+                .execute(&mut *tx)
+                .await?;
+        }
+    } else {
+        for table in [
+            "users",
+            "sync_manga",
+            "sync_tags",
+            "sync_manga_tags",
+            "sync_meta",
+            "sync_history",
+            "sync_categories",
+            "sync_favourites",
+        ] {
+            if sqlx::query(AssertSqlSafe(format!("SELECT 1 FROM {table} LIMIT 1")))
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some()
+            {
+                return Err(format!(
+                    "target database is not empty ({table}); pass --replace to overwrite"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(tx)
+}
+
+pub(crate) async fn reset_user_sequence(
+    tx: &mut Transaction<'_, Any>,
+    dialect: &str,
+) -> Result<()> {
+    if crate::db::is_postgres(dialect) {
+        sqlx::query("SELECT setval(pg_get_serial_sequence('users', 'id'), GREATEST(COALESCE((SELECT MAX(id) FROM users), 1), 1), (SELECT COUNT(*) > 0 FROM users))")
+            .fetch_one(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     if source == target || same_sqlite_file(source, target) {
         return Err("source and target database URLs must differ".into());
@@ -176,45 +235,7 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     crate::db::migrate(&dst, &dst_dialect).await?;
     crate::sync::migrate(&dst, &dst_dialect).await?;
 
-    let mut tx = dst.begin().await?;
-    if replace {
-        for table in [
-            "sync_favourites",
-            "sync_history",
-            "sync_categories",
-            "sync_meta",
-            "sync_manga_tags",
-            "sync_tags",
-            "sync_manga",
-            "users",
-        ] {
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table}")))
-                .execute(&mut *tx)
-                .await?;
-        }
-    } else {
-        for table in [
-            "users",
-            "sync_manga",
-            "sync_tags",
-            "sync_manga_tags",
-            "sync_meta",
-            "sync_history",
-            "sync_categories",
-            "sync_favourites",
-        ] {
-            if sqlx::query(AssertSqlSafe(format!("SELECT 1 FROM {table} LIMIT 1")))
-                .fetch_optional(&mut *tx)
-                .await?
-                .is_some()
-            {
-                return Err(format!(
-                    "target database is not empty ({table}); pass --replace to overwrite"
-                )
-                .into());
-            }
-        }
-    }
+    let mut tx = prepare_target(&dst, &dst_dialect, replace).await?;
 
     let users_rows = sqlx::query(
         "SELECT id, email, password_hash, reset_hash, reset_expires_at, token_version FROM users ORDER BY id",
@@ -374,11 +395,7 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     println!("sync_favourites: {}", favourites.len());
     drop(favourites);
 
-    if crate::db::is_postgres(&dst_dialect) {
-        sqlx::query("SELECT setval(pg_get_serial_sequence('users', 'id'), GREATEST(COALESCE((SELECT MAX(id) FROM users), 1), 1), (SELECT COUNT(*) > 0 FROM users))")
-            .fetch_one(&mut *tx)
-            .await?;
-    }
+    reset_user_sequence(&mut tx, &dst_dialect).await?;
 
     src_tx.commit().await?;
     tx.commit().await?;
@@ -605,6 +622,12 @@ mod tests {
             "sync_manga_tags",
             "sync_tags",
             "sync_manga",
+            "favourites",
+            "history",
+            "categories",
+            "manga_tags",
+            "manga",
+            "tags",
             "users",
             "schema_version",
         ] {
@@ -676,6 +699,7 @@ mod tests {
         let Ok(mysql_url) = std::env::var("KOTATSU_TEST_MYSQL_URL") else {
             return;
         };
+        let _guard = crate::MYSQL_TEST_LOCK.lock().await;
         let source = temp_path("mysql-source");
         let target = temp_path("mysql-target");
         seed(&source).await.expect("seed source");

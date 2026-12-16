@@ -69,7 +69,7 @@ impl Manga {
         }
         if !matches!(
             self.state.as_deref(),
-            Some("ONGOING" | "FINISHED" | "ABANDONED" | "PAUSED" | "UPCOMING")
+            Some("ONGOING" | "FINISHED" | "ABANDONED" | "PAUSED" | "UPCOMING" | "RESTRICTED")
         ) {
             self.state = None;
         }

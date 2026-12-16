@@ -1,5 +1,5 @@
 #[path = "sync_model.rs"]
-mod model;
+pub(crate) mod model;
 #[path = "sync_store.rs"]
 mod store;
 
