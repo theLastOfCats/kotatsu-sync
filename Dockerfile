@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.100.0-trixie AS build
+FROM mirror.gcr.io/library/rust:1.100.0-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
@@ -12,10 +12,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && rm -rf src target/release/kotatsu-sync target/release/kotatsu-sync.d
 COPY src ./src
 COPY templates ./templates
+# COPY preserves checkout mtimes, which can predate the dummy build above
+# and make cargo treat the dummy binary as fresh. Drop this crate's
+# fingerprint and artifacts so the real sources always recompile here;
+# dependency artifacts stay cached.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    cargo build --locked --release
+    rm -rf target/release/.fingerprint/kotatsu-sync-* \
+        target/release/deps/kotatsu_sync-* \
+        target/release/kotatsu-sync target/release/kotatsu-sync.d \
+    && cargo build --locked --release
 
-FROM docker.io/library/debian:trixie-slim
+FROM mirror.gcr.io/library/debian:trixie-slim
 LABEL org.opencontainers.image.source="https://github.com/theLastOfCats/kotatsu-sync"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /app/target/release/kotatsu-sync /usr/local/bin/kotatsu-sync

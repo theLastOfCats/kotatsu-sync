@@ -1,3 +1,10 @@
+// Canon revisions this storage layer was audited against: wire fixtures in
+// kotatsu-syncserver-experiments/contract-tests were recorded from the
+// original Ktor server at 700d5c6 (MariaDB 11.8), and the upstream
+// Kotatsu-Redo/kotatsu-syncserver clone HEAD at audit time was 0ec77df.
+// Routes, payloads, and status codes follow that contract; the merge
+// clocks and catalog-save gating below are deliberate refinements over
+// upstream's plain upserts (see `wins` and the save_manga call sites).
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
