@@ -1,6 +1,7 @@
 mod auth;
 mod config;
 mod db;
+mod db_migrate;
 mod sync;
 
 use axum::{
@@ -277,7 +278,8 @@ async fn normalize_path(mut request: Request, next: Next) -> Response {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().any(|arg| arg == "--healthcheck") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--healthcheck") {
         return healthcheck().await;
     }
     tracing_subscriber::fmt()
@@ -285,6 +287,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    if args.get(1).map(String::as_str) == Some("migrate-db") {
+        let mut replace = false;
+        let mut positional = Vec::new();
+        for arg in args.iter().skip(2) {
+            match arg.as_str() {
+                "--replace" => replace = true,
+                "--help" | "-h" => {
+                    println!(
+                        "usage: kotatsu-sync migrate-db [--replace] <source-url> <target-url>"
+                    );
+                    return Ok(());
+                }
+                value if value.starts_with('-') => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unknown option: {value}"),
+                    )
+                    .into());
+                }
+                value => positional.push(value),
+            }
+        }
+        if positional.len() != 2 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "usage: kotatsu-sync migrate-db [--replace] <source-url> <target-url>",
+            )
+            .into());
+        }
+        db_migrate::run(positional[0], positional[1], replace).await?;
+        return Ok(());
+    }
     let config = config::Config::from_env()?;
     let mailer = auth::Mailer::new(&config.mail)?;
     let address = SocketAddr::new(config.bind_address, config.port);

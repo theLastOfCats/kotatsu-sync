@@ -199,12 +199,15 @@ async fn find_user(
     state: &AppState,
     email: &str,
 ) -> Result<Option<(i64, String, i64)>, sqlx::Error> {
-    sqlx::query("SELECT id, password_hash, token_version FROM users WHERE email = ?")
-        .bind(email)
-        .fetch_optional(&state.pool)
-        .await?
-        .map(decode_user)
-        .transpose()
+    crate::db::query(
+        &state.dialect,
+        "SELECT id, password_hash, token_version FROM users WHERE email = ?",
+    )
+    .bind(email)
+    .fetch_optional(&state.pool)
+    .await?
+    .map(decode_user)
+    .transpose()
 }
 
 async fn hash_password(state: &AppState, password: String) -> Result<String, ApiError> {
@@ -267,11 +270,14 @@ async fn login(State(state): State<AppState>, Json(request): Json<LoginRequest>)
     let mut newly_created = false;
     if user.is_none() && state.config.allow_new_register {
         let hash = hash_password(&state, request.password.clone()).await?;
-        match sqlx::query("INSERT INTO users (email, password_hash) VALUES (?, ?)")
-            .bind(&email)
-            .bind(&hash)
-            .execute(&state.pool)
-            .await
+        match crate::db::query(
+            &state.dialect,
+            "INSERT INTO users (email, password_hash) VALUES (?, ?)",
+        )
+        .bind(&email)
+        .bind(&hash)
+        .execute(&state.pool)
+        .await
         {
             Ok(result) => {
                 newly_created = true;
@@ -347,12 +353,15 @@ pub async fn current_user(headers: &HeaderMap, state: &AppState) -> Result<i64, 
     )
     .map_err(|_| StatusCode::UNAUTHORIZED)?
     .claims;
-    let row = sqlx::query("SELECT token_version FROM users WHERE id = ?")
-        .bind(claims.user_id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|e| failure("reading session", e))?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let row = crate::db::query(
+        &state.dialect,
+        "SELECT token_version FROM users WHERE id = ?",
+    )
+    .bind(claims.user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| failure("reading session", e))?
+    .ok_or(StatusCode::UNAUTHORIZED)?;
     let version: i64 = row
         .try_get("token_version")
         .map_err(|e| failure("decoding session", e))?;
@@ -364,7 +373,7 @@ pub async fn current_user(headers: &HeaderMap, state: &AppState) -> Result<i64, 
 
 async fn me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
     let id = current_user(&headers, &state).await?;
-    let row = sqlx::query("SELECT email FROM users WHERE id = ?")
+    let row = crate::db::query(&state.dialect, "SELECT email FROM users WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.pool)
         .await
@@ -388,7 +397,10 @@ async fn forgot_password(
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
     let email = normalize_email(&request.email);
     let now = now();
-    let result = sqlx::query("UPDATE users SET reset_hash = ?, reset_expires_at = ? WHERE email = ? AND (reset_hash IS NULL OR reset_expires_at IS NULL OR reset_expires_at <= ?)")
+    let result = crate::db::query(
+        &state.dialect,
+        "UPDATE users SET reset_hash = ?, reset_expires_at = ? WHERE email = ? AND (reset_hash IS NULL OR reset_expires_at IS NULL OR reset_expires_at <= ?)",
+    )
         .bind(&digest).bind(now + 900).bind(&email).bind(now).execute(&state.pool).await
         .map_err(|e| failure("creating password reset", e))?;
     if result.rows_affected() == 1 {
@@ -403,10 +415,12 @@ async fn forgot_password(
         // minutes instead of holding the response hostage to SMTP.
         let mailer = state.mailer.clone();
         let pool = state.pool.clone();
+        let dialect = state.dialect.clone();
         tokio::spawn(async move {
             if let Err(error) = mailer.send_reset(&email, &link).await {
                 tracing::error!("sending password reset email: {error}");
-                if let Err(error) = sqlx::query(
+                if let Err(error) = crate::db::query(
+                    &dialect,
                     "UPDATE users SET reset_hash = NULL, reset_expires_at = NULL WHERE reset_hash = ?",
                 )
                 .bind(&digest)
@@ -426,12 +440,15 @@ async fn reset_password(
     Json(request): Json<ResetRequest>,
 ) -> ApiResult {
     let digest = hex::encode(Sha256::digest(request.reset_token.as_bytes()));
-    let row = sqlx::query("SELECT id FROM users WHERE reset_hash = ? AND reset_expires_at >= ?")
-        .bind(&digest)
-        .bind(now())
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|e| failure("finding password reset", e))?;
+    let row = crate::db::query(
+        &state.dialect,
+        "SELECT id FROM users WHERE reset_hash = ? AND reset_expires_at >= ?",
+    )
+    .bind(&digest)
+    .bind(now())
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| failure("finding password reset", e))?;
     if row.is_none() {
         return Ok((StatusCode::BAD_REQUEST, INVALID_TOKEN).into_response());
     }
@@ -443,7 +460,10 @@ async fn reset_password(
             .into_response());
     }
     let hash = hash_password(&state, request.password).await?;
-    let result = sqlx::query("UPDATE users SET password_hash = ?, reset_hash = NULL, reset_expires_at = NULL, token_version = token_version + 1 WHERE reset_hash = ? AND reset_expires_at >= ?")
+    let result = crate::db::query(
+        &state.dialect,
+        "UPDATE users SET password_hash = ?, reset_hash = NULL, reset_expires_at = NULL, token_version = token_version + 1 WHERE reset_hash = ? AND reset_expires_at >= ?",
+    )
         .bind(hash).bind(digest).bind(now()).execute(&state.pool).await
         .map_err(|e| failure("changing password", e))?;
     if result.rows_affected() != 1 {

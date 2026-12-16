@@ -1,6 +1,153 @@
-use sqlx::{AnyPool, ConnectOptions, Row, any::AnyPoolOptions, sqlite::SqliteConnectOptions};
-use std::{env, io, time::Duration};
+use sqlx::query::Query;
+use sqlx::{
+    Any, AnyPool, AssertSqlSafe, ConnectOptions, Row, any::AnyArguments, any::AnyPoolOptions,
+    sqlite::SqliteConnectOptions,
+};
+use std::{env, io, str::FromStr, time::Duration};
 use url::Url;
+
+pub(crate) fn is_postgres(dialect: &str) -> bool {
+    dialect == "postgres"
+}
+
+/// Renders `?` placeholders for the selected dialect. SQLite and MySQL use
+/// positional `?`, while Postgres requires numbered `$1..$N` markers.
+pub(crate) fn rewrite_placeholders(sql: &str) -> String {
+    let mut output = String::with_capacity(sql.len() + 8);
+    let mut chars = sql.chars().peekable();
+    let mut index = 0;
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            output.push(ch);
+            if quoted && chars.peek() == Some(&'\'') {
+                output.push(chars.next().expect("peeked quote"));
+            } else {
+                quoted = !quoted;
+            }
+        } else if ch == '?' && !quoted {
+            index += 1;
+            output.push('$');
+            output.push_str(&index.to_string());
+        } else {
+            output.push(ch);
+        }
+    }
+    output
+}
+
+pub(crate) fn query(dialect: &str, sql: &'static str) -> Query<'static, Any, AnyArguments> {
+    if is_postgres(dialect) {
+        sqlx::query(AssertSqlSafe(rewrite_placeholders(sql)))
+    } else {
+        sqlx::query(sql)
+    }
+}
+
+pub(crate) fn query_owned(dialect: &str, sql: String) -> Query<'static, Any, AnyArguments> {
+    if is_postgres(dialect) {
+        sqlx::query(AssertSqlSafe(rewrite_placeholders(&sql)))
+    } else {
+        sqlx::query(AssertSqlSafe(sql))
+    }
+}
+
+pub(crate) fn list_placeholders(dialect: &str, count: usize) -> String {
+    let mut output = String::new();
+    for index in 0..count {
+        if index > 0 {
+            output.push_str(", ");
+        }
+        if is_postgres(dialect) {
+            output.push('$');
+            output.push_str(&(index + 1).to_string());
+        } else {
+            output.push('?');
+        }
+    }
+    output
+}
+
+pub(crate) fn values_placeholders(dialect: &str, rows: usize, columns: usize) -> String {
+    let mut output = String::new();
+    let mut index = 1;
+    for row in 0..rows {
+        if row > 0 {
+            output.push_str(", ");
+        }
+        output.push('(');
+        for column in 0..columns {
+            if column > 0 {
+                output.push_str(", ");
+            }
+            if is_postgres(dialect) {
+                output.push('$');
+                output.push_str(&index.to_string());
+                index += 1;
+            } else {
+                output.push('?');
+            }
+        }
+        output.push(')');
+    }
+    output
+}
+
+pub fn dialect_from_url(url: &str) -> Result<String, Box<dyn std::error::Error>> {
+    if !url.contains("://") || url.starts_with("sqlite:") {
+        Ok("sqlite".into())
+    } else if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        Ok("postgres".into())
+    } else if url.starts_with("mysql://") {
+        Ok("mysql".into())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported database URL: {url}"),
+        )
+        .into())
+    }
+}
+
+pub async fn connect_url(
+    raw: &str,
+    create: bool,
+) -> Result<(AnyPool, String), Box<dyn std::error::Error>> {
+    sqlx::any::install_default_drivers();
+    let dialect = dialect_from_url(raw)?;
+    let database_url = if dialect == "sqlite" {
+        let options = if raw.starts_with("sqlite:") {
+            SqliteConnectOptions::from_str(raw)?
+        } else {
+            SqliteConnectOptions::new().filename(raw)
+        };
+        options.create_if_missing(create).to_url_lossy().to_string()
+    } else {
+        raw.to_owned()
+    };
+    let options = AnyPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(60))
+        .max_lifetime(None)
+        .idle_timeout(None)
+        .max_connections(if dialect == "sqlite" { 1 } else { 16 });
+    let options = if dialect == "sqlite" {
+        options.after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("PRAGMA busy_timeout = 30000")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("PRAGMA foreign_keys = ON")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+    } else {
+        options
+    };
+    let pool = options.connect(&database_url).await?;
+    Ok((pool, dialect))
+}
 
 pub async fn connect() -> Result<(AnyPool, String), Box<dyn std::error::Error>> {
     let dialect = env::var("DATABASE_DIALECT").unwrap_or_else(|_| "sqlite".into());
@@ -8,6 +155,38 @@ pub async fn connect() -> Result<(AnyPool, String), Box<dyn std::error::Error>> 
         "sqlite" => {
             let path = env::var("DATABASE_PATH").unwrap_or_else(|_| "kotatsu.sqlite".into());
             connect_sqlite(&path).await
+        }
+        "postgres" => {
+            sqlx::any::install_default_drivers();
+            let options = AnyPoolOptions::new()
+                .acquire_timeout(Duration::from_secs(60))
+                .max_lifetime(None)
+                .idle_timeout(None)
+                .max_connections(16);
+            let url = if let Ok(url) = env::var("DATABASE_URL") {
+                url
+            } else {
+                let host = env::var("DATABASE_HOST").unwrap_or_else(|_| "localhost".into());
+                let port = env::var("DATABASE_PORT")
+                    .unwrap_or_else(|_| "5432".into())
+                    .parse::<u16>()?;
+                let user = env::var("DATABASE_USER").unwrap_or_else(|_| "kotatsu".into());
+                let password = env::var("DATABASE_PASSWORD").unwrap_or_default();
+                let name = env::var("DATABASE_NAME").unwrap_or_else(|_| "kotatsu_db".into());
+                let mut url = Url::parse("postgres://localhost/")?;
+                url.set_host(Some(&host))
+                    .map_err(|_| io::Error::other("invalid DATABASE_HOST"))?;
+                url.set_port(Some(port))
+                    .map_err(|_| io::Error::other("invalid DATABASE_PORT"))?;
+                url.set_username(&user)
+                    .map_err(|_| io::Error::other("invalid DATABASE_USER"))?;
+                url.set_password(Some(&password))
+                    .map_err(|_| io::Error::other("invalid DATABASE_PASSWORD"))?;
+                url.set_path(&name);
+                url.to_string()
+            };
+            let pool = options.connect(&url).await?;
+            Ok((pool, dialect))
         }
         "mysql" => {
             sqlx::any::install_default_drivers();
@@ -38,7 +217,7 @@ pub async fn connect() -> Result<(AnyPool, String), Box<dyn std::error::Error>> 
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "DATABASE_DIALECT must be sqlite or mysql",
+            "DATABASE_DIALECT must be sqlite, mysql, or postgres",
         )
         .into()),
     }
@@ -114,7 +293,16 @@ pub async fn migrate(pool: &AnyPool, dialect: &str) -> Result<(), sqlx::Error> {
                 Some(version)
             }
         };
-    let users = if dialect == "mysql" {
+    let users = if dialect == "postgres" {
+        "CREATE TABLE IF NOT EXISTS users (\
+            id BIGSERIAL PRIMARY KEY,\
+            email TEXT NOT NULL UNIQUE,\
+            password_hash TEXT NOT NULL,\
+            reset_hash TEXT,\
+            reset_expires_at BIGINT,\
+            token_version BIGINT NOT NULL DEFAULT 0\
+        )"
+    } else if dialect == "mysql" {
         "CREATE TABLE IF NOT EXISTS users (\
             id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,\
             email VARCHAR(320) NOT NULL UNIQUE,\
@@ -135,7 +323,7 @@ pub async fn migrate(pool: &AnyPool, dialect: &str) -> Result<(), sqlx::Error> {
         )"
     };
     sqlx::query(users).execute(pool).await?;
-    if dialect == "sqlite" {
+    if dialect != "mysql" {
         sqlx::query("CREATE INDEX IF NOT EXISTS users_reset_hash ON users(reset_hash)")
             .execute(pool)
             .await?;
@@ -152,7 +340,7 @@ pub async fn migrate(pool: &AnyPool, dialect: &str) -> Result<(), sqlx::Error> {
         let normalized = crate::auth::normalize_email(&email);
         if normalized != email {
             let id: i64 = row.try_get("id")?;
-            sqlx::query("UPDATE users SET email = ? WHERE id = ?")
+            query(dialect, "UPDATE users SET email = ? WHERE id = ?")
                 .bind(&normalized)
                 .bind(id)
                 .execute(pool)
@@ -161,14 +349,14 @@ pub async fn migrate(pool: &AnyPool, dialect: &str) -> Result<(), sqlx::Error> {
     }
     match stored_version {
         None => {
-            sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
+            query(dialect, "INSERT INTO schema_version (version) VALUES (?)")
                 .bind(SCHEMA_VERSION)
                 .execute(pool)
                 .await?;
         }
         Some(version) if version < SCHEMA_VERSION => {
             // No migrations yet: version 1 is the first tracked shape.
-            sqlx::query("UPDATE schema_version SET version = ?")
+            query(dialect, "UPDATE schema_version SET version = ?")
                 .bind(SCHEMA_VERSION)
                 .execute(pool)
                 .await?;
@@ -192,6 +380,19 @@ mod tests {
             .await
             .expect("user row");
         row.try_get("email").expect("email column")
+    }
+
+    #[test]
+    fn rewrites_placeholders_for_postgres_only() {
+        assert_eq!(
+            rewrite_placeholders("SELECT ?, '?' WHERE x = ?"),
+            "SELECT $1, '?' WHERE x = $2"
+        );
+        assert_eq!(rewrite_placeholders("SELECT ?"), "SELECT $1");
+        assert_eq!(list_placeholders("postgres", 3), "$1, $2, $3");
+        assert_eq!(list_placeholders("sqlite", 3), "?, ?, ?");
+        assert_eq!(values_placeholders("postgres", 2, 2), "($1, $2), ($3, $4)");
+        assert_eq!(values_placeholders("mysql", 2, 2), "(?, ?), (?, ?)");
     }
 
     #[tokio::test]

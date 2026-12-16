@@ -1581,6 +1581,9 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "socket2"
@@ -1649,6 +1652,7 @@ dependencies = [
  "percent-encoding",
  "rustls",
  "serde",
+ "serde_json",
  "sha2",
  "smallvec",
  "thiserror",
@@ -1690,6 +1694,7 @@ dependencies = [
  "sha2",
  "sqlx-core",
  "sqlx-mysql",
+ "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
  "tokio",
@@ -1734,6 +1739,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags",
  "byteorder",
+ "crc",
  "dotenvy",
  "etcetera",
  "futures-channel",
@@ -1747,6 +1753,8 @@ dependencies = [
  "md-5",
  "memchr",
  "rand",
+ "serde",
+ "serde_json",
  "sha2",
  "smallvec",
  "sqlx-core",

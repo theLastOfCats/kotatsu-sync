@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Serialize, de::DeserializeOwned};
-use sqlx::{Any, AnyPool, AssertSqlSafe, QueryBuilder, Row, Transaction};
+use sqlx::{Any, AnyPool, AssertSqlSafe, Row, Transaction};
 
 use super::model::{
     Category, Favourite, FavouriteData, FavouritesPackage, History, HistoryData, HistoryPackage,
@@ -84,15 +84,21 @@ async fn lock_account(tx: &mut Tx<'_>, dialect: &str, user_id: i64) -> Result<()
     } else {
         "INSERT INTO sync_meta (user_id, favourites_ts, history_ts) VALUES (?, 0, 0) ON CONFLICT(user_id) DO UPDATE SET user_id = excluded.user_id"
     };
-    sqlx::query(sql).bind(user_id).execute(&mut **tx).await?;
+    crate::db::query(dialect, sql)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 
-async fn timestamps(tx: &mut Tx<'_>, user_id: i64) -> Result<(i64, i64), Error> {
-    let row = sqlx::query("SELECT favourites_ts, history_ts FROM sync_meta WHERE user_id = ?")
-        .bind(user_id)
-        .fetch_optional(&mut **tx)
-        .await?;
+async fn timestamps(tx: &mut Tx<'_>, dialect: &str, user_id: i64) -> Result<(i64, i64), Error> {
+    let row = crate::db::query(
+        dialect,
+        "SELECT favourites_ts, history_ts FROM sync_meta WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await?;
     match row {
         Some(row) => Ok((row.try_get("favourites_ts")?, row.try_get("history_ts")?)),
         None => Ok((0, 0)),
@@ -107,13 +113,18 @@ fn now_ms() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 
-async fn update_timestamp(tx: &mut Tx<'_>, user_id: i64, history: bool) -> Result<(), Error> {
+async fn update_timestamp(
+    tx: &mut Tx<'_>,
+    dialect: &str,
+    user_id: i64,
+    history: bool,
+) -> Result<(), Error> {
     let sql = if history {
         "UPDATE sync_meta SET history_ts = ? WHERE user_id = ?"
     } else {
         "UPDATE sync_meta SET favourites_ts = ? WHERE user_id = ?"
     };
-    sqlx::query(sql)
+    crate::db::query(dialect, sql)
         .bind(now_ms())
         .bind(user_id)
         .execute(&mut **tx)
@@ -124,6 +135,7 @@ async fn update_timestamp(tx: &mut Tx<'_>, user_id: i64, history: bool) -> Resul
 // Attach tags for the whole result in bounded queries, not once per manga.
 async fn attach_tags<'a>(
     tx: &mut Tx<'_>,
+    dialect: &str,
     mangas: impl IntoIterator<Item = &'a mut Manga>,
 ) -> Result<(), Error> {
     let mangas: Vec<&mut Manga> = mangas.into_iter().collect();
@@ -132,17 +144,15 @@ async fn attach_tags<'a>(
     ids.dedup();
     let mut tags: HashMap<i64, Vec<Tag>> = HashMap::new();
     for chunk in ids.chunks(BATCH) {
-        let mut query = QueryBuilder::<Any>::new(
-            "SELECT mt.manga_id, t.doc FROM sync_manga_tags mt JOIN sync_tags t ON t.tag_id = mt.tag_id WHERE mt.manga_id IN (",
+        let sql = format!(
+            "SELECT mt.manga_id, t.doc FROM sync_manga_tags mt JOIN sync_tags t ON t.tag_id = mt.tag_id WHERE mt.manga_id IN ({}) ORDER BY mt.manga_id, mt.tag_id",
+            crate::db::list_placeholders(dialect, chunk.len())
         );
-        {
-            let mut separated = query.separated(", ");
-            for id in chunk {
-                separated.push_bind(*id);
-            }
+        let mut query = crate::db::query_owned(dialect, sql);
+        for id in chunk {
+            query = query.bind(*id);
         }
-        query.push(") ORDER BY mt.manga_id, mt.tag_id");
-        for row in query.build().fetch_all(&mut **tx).await? {
+        for row in query.fetch_all(&mut **tx).await? {
             let id: i64 = row.try_get("manga_id")?;
             let doc: String = row.try_get("doc")?;
             tags.entry(id).or_default().push(decode(&doc)?);
@@ -155,8 +165,11 @@ async fn attach_tags<'a>(
     Ok(())
 }
 
-async fn load_history(tx: &mut Tx<'_>, user_id: i64) -> Result<Vec<History>, Error> {
-    let rows = sqlx::query("SELECT h.manga_id, h.doc AS row_doc, m.doc AS manga_doc FROM sync_history h JOIN sync_manga m ON m.manga_id = h.manga_id WHERE h.user_id = ? ORDER BY h.manga_id")
+async fn load_history(tx: &mut Tx<'_>, dialect: &str, user_id: i64) -> Result<Vec<History>, Error> {
+    let rows = crate::db::query(
+        dialect,
+        "SELECT h.manga_id, h.doc AS row_doc, m.doc AS manga_doc FROM sync_history h JOIN sync_manga m ON m.manga_id = h.manga_id WHERE h.user_id = ? ORDER BY h.manga_id",
+    )
         .bind(user_id).fetch_all(&mut **tx).await?;
     let mut history = Vec::with_capacity(rows.len());
     for row in rows {
@@ -168,16 +181,22 @@ async fn load_history(tx: &mut Tx<'_>, user_id: i64) -> Result<Vec<History>, Err
             data: decode(&doc)?,
         });
     }
-    attach_tags(tx, history.iter_mut().map(|row| &mut row.manga)).await?;
+    attach_tags(tx, dialect, history.iter_mut().map(|row| &mut row.manga)).await?;
     Ok(history)
 }
 
-async fn load_categories(tx: &mut Tx<'_>, user_id: i64) -> Result<Vec<Category>, Error> {
-    let rows =
-        sqlx::query("SELECT doc FROM sync_categories WHERE user_id = ? ORDER BY category_id")
-            .bind(user_id)
-            .fetch_all(&mut **tx)
-            .await?;
+async fn load_categories(
+    tx: &mut Tx<'_>,
+    dialect: &str,
+    user_id: i64,
+) -> Result<Vec<Category>, Error> {
+    let rows = crate::db::query(
+        dialect,
+        "SELECT doc FROM sync_categories WHERE user_id = ? ORDER BY category_id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut **tx)
+    .await?;
     rows.into_iter()
         .map(|row| {
             let doc: String = row.try_get("doc")?;
@@ -186,8 +205,15 @@ async fn load_categories(tx: &mut Tx<'_>, user_id: i64) -> Result<Vec<Category>,
         .collect()
 }
 
-async fn load_favourites(tx: &mut Tx<'_>, user_id: i64) -> Result<Vec<Favourite>, Error> {
-    let rows = sqlx::query("SELECT f.manga_id, f.category_id, f.doc AS row_doc, m.doc AS manga_doc FROM sync_favourites f JOIN sync_manga m ON m.manga_id = f.manga_id WHERE f.user_id = ? ORDER BY f.manga_id, f.category_id")
+async fn load_favourites(
+    tx: &mut Tx<'_>,
+    dialect: &str,
+    user_id: i64,
+) -> Result<Vec<Favourite>, Error> {
+    let rows = crate::db::query(
+        dialect,
+        "SELECT f.manga_id, f.category_id, f.doc AS row_doc, m.doc AS manga_doc FROM sync_favourites f JOIN sync_manga m ON m.manga_id = f.manga_id WHERE f.user_id = ? ORDER BY f.manga_id, f.category_id",
+    )
         .bind(user_id).fetch_all(&mut **tx).await?;
     let mut favourites = Vec::with_capacity(rows.len());
     for row in rows {
@@ -201,7 +227,7 @@ async fn load_favourites(tx: &mut Tx<'_>, user_id: i64) -> Result<Vec<Favourite>
             data: decode(&doc)?,
         });
     }
-    attach_tags(tx, favourites.iter_mut().map(|row| &mut row.manga)).await?;
+    attach_tags(tx, dialect, favourites.iter_mut().map(|row| &mut row.manga)).await?;
     Ok(favourites)
 }
 
@@ -246,16 +272,20 @@ async fn save_manga<'a>(
         }
     }
     for chunk in card_docs.chunks(BATCH) {
-        let mut query = QueryBuilder::<Any>::new("INSERT INTO sync_manga (manga_id, doc) ");
-        query.push_values(chunk, |mut row, (id, doc)| {
-            row.push_bind(*id).push_bind(doc.as_str());
-        });
-        query.push(suffix(
-            dialect,
-            " ON CONFLICT(manga_id) DO UPDATE SET doc = excluded.doc",
-            " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
-        ));
-        query.build().execute(&mut **tx).await?;
+        let sql = format!(
+            "INSERT INTO sync_manga (manga_id, doc) VALUES {}{}",
+            crate::db::values_placeholders(dialect, chunk.len(), 2),
+            suffix(
+                dialect,
+                " ON CONFLICT(manga_id) DO UPDATE SET doc = excluded.doc",
+                " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
+            )
+        );
+        let mut query = crate::db::query_owned(dialect, sql);
+        for (id, doc) in chunk {
+            query = query.bind(*id).bind(doc.as_str());
+        }
+        query.execute(&mut **tx).await?;
     }
     let mut tag_docs = Vec::new();
     for (id, tag) in tags {
@@ -264,16 +294,20 @@ async fn save_manga<'a>(
         }
     }
     for chunk in tag_docs.chunks(BATCH) {
-        let mut query = QueryBuilder::<Any>::new("INSERT INTO sync_tags (tag_id, doc) ");
-        query.push_values(chunk, |mut row, (id, doc)| {
-            row.push_bind(*id).push_bind(doc.as_str());
-        });
-        query.push(suffix(
-            dialect,
-            " ON CONFLICT(tag_id) DO UPDATE SET doc = excluded.doc",
-            " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
-        ));
-        query.build().execute(&mut **tx).await?;
+        let sql = format!(
+            "INSERT INTO sync_tags (tag_id, doc) VALUES {}{}",
+            crate::db::values_placeholders(dialect, chunk.len(), 2),
+            suffix(
+                dialect,
+                " ON CONFLICT(tag_id) DO UPDATE SET doc = excluded.doc",
+                " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
+            )
+        );
+        let mut query = crate::db::query_owned(dialect, sql);
+        for (id, doc) in chunk {
+            query = query.bind(*id).bind(doc.as_str());
+        }
+        query.execute(&mut **tx).await?;
     }
     // Tag links are append-only, as in the upstream reference
     // (`Database.upsertManga` in Kotatsu-Redo/kotatsu-syncserver inserts
@@ -285,16 +319,20 @@ async fn save_manga<'a>(
         .collect();
     let changed = !card_docs.is_empty() || !tag_docs.is_empty() || !new_links.is_empty();
     for chunk in new_links.chunks(BATCH) {
-        let mut query = QueryBuilder::<Any>::new("INSERT INTO sync_manga_tags (manga_id, tag_id) ");
-        query.push_values(chunk, |mut row, (manga_id, tag_id)| {
-            row.push_bind(*manga_id).push_bind(*tag_id);
-        });
-        query.push(suffix(
-            dialect,
-            " ON CONFLICT(manga_id, tag_id) DO NOTHING",
-            " ON DUPLICATE KEY UPDATE tag_id = VALUES(tag_id)",
-        ));
-        query.build().execute(&mut **tx).await?;
+        let sql = format!(
+            "INSERT INTO sync_manga_tags (manga_id, tag_id) VALUES {}{}",
+            crate::db::values_placeholders(dialect, chunk.len(), 2),
+            suffix(
+                dialect,
+                " ON CONFLICT(manga_id, tag_id) DO NOTHING",
+                " ON DUPLICATE KEY UPDATE tag_id = VALUES(tag_id)",
+            )
+        );
+        let mut query = crate::db::query_owned(dialect, sql);
+        for (manga_id, tag_id) in chunk {
+            query = query.bind(*manga_id).bind(*tag_id);
+        }
+        query.execute(&mut **tx).await?;
     }
     Ok(changed)
 }
@@ -310,19 +348,20 @@ async fn save_history(
         .map(|(&id, data)| Ok((id, encode_for(dialect, data)?)))
         .collect::<Result<_, Error>>()?;
     for chunk in docs.chunks(BATCH) {
-        let mut query =
-            QueryBuilder::<Any>::new("INSERT INTO sync_history (user_id, manga_id, doc) ");
-        query.push_values(chunk, |mut row, (id, doc)| {
-            row.push_bind(user_id)
-                .push_bind(*id)
-                .push_bind(doc.as_str());
-        });
-        query.push(suffix(
-            dialect,
-            " ON CONFLICT(user_id, manga_id) DO UPDATE SET doc = excluded.doc",
-            " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
-        ));
-        query.build().execute(&mut **tx).await?;
+        let sql = format!(
+            "INSERT INTO sync_history (user_id, manga_id, doc) VALUES {}{}",
+            crate::db::values_placeholders(dialect, chunk.len(), 3),
+            suffix(
+                dialect,
+                " ON CONFLICT(user_id, manga_id) DO UPDATE SET doc = excluded.doc",
+                " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
+            )
+        );
+        let mut query = crate::db::query_owned(dialect, sql);
+        for (id, doc) in chunk {
+            query = query.bind(user_id).bind(*id).bind(doc.as_str());
+        }
+        query.execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -338,19 +377,20 @@ async fn save_categories(
         .map(|(&id, data)| Ok((id, encode_for(dialect, data)?)))
         .collect::<Result<_, Error>>()?;
     for chunk in docs.chunks(BATCH) {
-        let mut query =
-            QueryBuilder::<Any>::new("INSERT INTO sync_categories (user_id, category_id, doc) ");
-        query.push_values(chunk, |mut row, (id, doc)| {
-            row.push_bind(user_id)
-                .push_bind(i64::from(*id))
-                .push_bind(doc.as_str());
-        });
-        query.push(suffix(
-            dialect,
-            " ON CONFLICT(user_id, category_id) DO UPDATE SET doc = excluded.doc",
-            " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
-        ));
-        query.build().execute(&mut **tx).await?;
+        let sql = format!(
+            "INSERT INTO sync_categories (user_id, category_id, doc) VALUES {}{}",
+            crate::db::values_placeholders(dialect, chunk.len(), 3),
+            suffix(
+                dialect,
+                " ON CONFLICT(user_id, category_id) DO UPDATE SET doc = excluded.doc",
+                " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
+            )
+        );
+        let mut query = crate::db::query_owned(dialect, sql);
+        for (id, doc) in chunk {
+            query = query.bind(user_id).bind(i64::from(*id)).bind(doc.as_str());
+        }
+        query.execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -366,21 +406,24 @@ async fn save_favourites(
         .map(|(&(manga, category), data)| Ok((manga, category, encode_for(dialect, data)?)))
         .collect::<Result<_, Error>>()?;
     for chunk in docs.chunks(BATCH) {
-        let mut query = QueryBuilder::<Any>::new(
-            "INSERT INTO sync_favourites (user_id, manga_id, category_id, doc) ",
+        let sql = format!(
+            "INSERT INTO sync_favourites (user_id, manga_id, category_id, doc) VALUES {}{}",
+            crate::db::values_placeholders(dialect, chunk.len(), 4),
+            suffix(
+                dialect,
+                " ON CONFLICT(user_id, manga_id, category_id) DO UPDATE SET doc = excluded.doc",
+                " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
+            )
         );
-        query.push_values(chunk, |mut row, (manga, category, doc)| {
-            row.push_bind(user_id)
-                .push_bind(*manga)
-                .push_bind(i64::from(*category))
-                .push_bind(doc.as_str());
-        });
-        query.push(suffix(
-            dialect,
-            " ON CONFLICT(user_id, manga_id, category_id) DO UPDATE SET doc = excluded.doc",
-            " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
-        ));
-        query.build().execute(&mut **tx).await?;
+        let mut query = crate::db::query_owned(dialect, sql);
+        for (manga, category, doc) in chunk {
+            query = query
+                .bind(user_id)
+                .bind(*manga)
+                .bind(i64::from(*category))
+                .bind(doc.as_str());
+        }
+        query.execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -447,8 +490,8 @@ pub async fn history(
     if request.is_some() {
         lock_account(&mut tx, dialect, user_id).await?;
     }
-    let (_, timestamp) = timestamps(&mut tx, user_id).await?;
-    let mut old = load_history(&mut tx, user_id).await?;
+    let (_, timestamp) = timestamps(&mut tx, dialect, user_id).await?;
+    let mut old = load_history(&mut tx, dialect, user_id).await?;
     let rows = if let Some(request) = request {
         let mut current: HashMap<i64, HistoryData> = old
             .iter()
@@ -499,9 +542,9 @@ pub async fn history(
         let rows = if reuse {
             old
         } else {
-            load_history(&mut tx, user_id).await?
+            load_history(&mut tx, dialect, user_id).await?
         };
-        update_timestamp(&mut tx, user_id, true).await?;
+        update_timestamp(&mut tx, dialect, user_id, true).await?;
         rows
     } else {
         old
@@ -535,9 +578,9 @@ pub async fn favourites(
     if request.is_some() {
         lock_account(&mut tx, dialect, user_id).await?;
     }
-    let (timestamp, _) = timestamps(&mut tx, user_id).await?;
-    let mut old_categories = load_categories(&mut tx, user_id).await?;
-    let mut old_favourites = load_favourites(&mut tx, user_id).await?;
+    let (timestamp, _) = timestamps(&mut tx, dialect, user_id).await?;
+    let mut old_categories = load_categories(&mut tx, dialect, user_id).await?;
+    let mut old_favourites = load_favourites(&mut tx, dialect, user_id).await?;
     let (categories, favourites) = if let Some(request) = request {
         let mut current_categories: HashMap<i32, Category> = old_categories
             .iter()
@@ -608,7 +651,7 @@ pub async fn favourites(
         ) {
             old_categories
         } else {
-            load_categories(&mut tx, user_id).await?
+            load_categories(&mut tx, dialect, user_id).await?
         };
         let favourites = if !manga_changed
             && patch_snapshot(
@@ -619,9 +662,9 @@ pub async fn favourites(
             ) {
             old_favourites
         } else {
-            load_favourites(&mut tx, user_id).await?
+            load_favourites(&mut tx, dialect, user_id).await?
         };
-        update_timestamp(&mut tx, user_id, false).await?;
+        update_timestamp(&mut tx, dialect, user_id, false).await?;
         (categories, favourites)
     } else {
         (old_categories, old_favourites)
@@ -640,33 +683,41 @@ pub async fn favourites(
 /// an unbounded `limit` beyond that range.
 const MAX_CATALOG_LIMIT: i64 = 1000;
 
-pub async fn catalog(pool: &AnyPool, offset: i64, limit: i64) -> Result<Vec<Manga>, Error> {
+pub async fn catalog(
+    pool: &AnyPool,
+    dialect: &str,
+    offset: i64,
+    limit: i64,
+) -> Result<Vec<Manga>, Error> {
     let mut tx = pool.begin().await?;
-    let rows = sqlx::query("SELECT doc FROM sync_manga ORDER BY manga_id LIMIT ? OFFSET ?")
-        .bind(limit.min(MAX_CATALOG_LIMIT))
-        .bind(offset)
-        .fetch_all(&mut *tx)
-        .await?;
+    let rows = crate::db::query(
+        dialect,
+        "SELECT doc FROM sync_manga ORDER BY manga_id LIMIT ? OFFSET ?",
+    )
+    .bind(limit.min(MAX_CATALOG_LIMIT))
+    .bind(offset)
+    .fetch_all(&mut *tx)
+    .await?;
     let mut mangas = Vec::with_capacity(rows.len());
     for row in rows {
         let doc: String = row.try_get("doc")?;
         mangas.push(decode(&doc)?);
     }
-    attach_tags(&mut tx, mangas.iter_mut()).await?;
+    attach_tags(&mut tx, dialect, mangas.iter_mut()).await?;
     tx.commit().await?;
     Ok(mangas)
 }
 
-pub async fn manga(pool: &AnyPool, id: i64) -> Result<Option<Manga>, Error> {
+pub async fn manga(pool: &AnyPool, dialect: &str, id: i64) -> Result<Option<Manga>, Error> {
     let mut tx = pool.begin().await?;
-    let row = sqlx::query("SELECT doc FROM sync_manga WHERE manga_id = ?")
+    let row = crate::db::query(dialect, "SELECT doc FROM sync_manga WHERE manga_id = ?")
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
     let manga = if let Some(row) = row {
         let doc: String = row.try_get("doc")?;
         let mut mangas = vec![decode(&doc)?];
-        attach_tags(&mut tx, mangas.iter_mut()).await?;
+        attach_tags(&mut tx, dialect, mangas.iter_mut()).await?;
         mangas.pop()
     } else {
         None
@@ -847,7 +898,7 @@ mod tests {
         // decision: a losing upload changes neither the user row nor
         // the shared catalog card.
         assert_eq!(stale.history[0].data.page, 5);
-        let catalog_card = manga(&pool, 1)
+        let catalog_card = manga(&pool, "sqlite", 1)
             .await
             .expect("catalog read")
             .expect("catalog card");

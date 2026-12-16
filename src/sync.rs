@@ -115,9 +115,14 @@ async fn get_catalog(
         .and_then(|s| s.parse::<i32>().ok())
         .filter(|n| *n >= 0)
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let response = store::catalog(&state.pool, i64::from(offset), i64::from(limit))
-        .await
-        .map_err(storage_error)?;
+    let response = store::catalog(
+        &state.pool,
+        &state.dialect,
+        i64::from(offset),
+        i64::from(limit),
+    )
+    .await
+    .map_err(storage_error)?;
     Ok(Json(response).into_response())
 }
 
@@ -126,7 +131,7 @@ async fn get_manga(
     Path(id): Path<String>,
 ) -> Result<Response, StatusCode> {
     let id = id.parse::<i64>().map_err(|_| StatusCode::NOT_FOUND)?;
-    let response = store::manga(&state.pool, id)
+    let response = store::manga(&state.pool, &state.dialect, id)
         .await
         .map_err(storage_error)?
         .ok_or(StatusCode::NOT_FOUND)?;

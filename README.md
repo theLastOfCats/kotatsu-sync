@@ -1,6 +1,6 @@
 # Kotatsu Sync
 
-Self-hosted sync for the Kotatsu Android reader: accounts, reading history, favourites, and categories. Runs on SQLite by default, with optional MySQL storage. The Rust/Axum implementation was extracted from [the sync server experiments](https://github.com/theLastOfCats/kotatsu-syncserver-experiments), which also hosts the [HTTP contract scenarios](https://github.com/theLastOfCats/kotatsu-syncserver-experiments/tree/main/contract-tests).
+Self-hosted sync for the Kotatsu Android reader: accounts, reading history, favourites, and categories. Runs on SQLite by default, with optional MySQL or PostgreSQL storage. The Rust/Axum implementation was extracted from [the sync server experiments](https://github.com/theLastOfCats/kotatsu-syncserver-experiments), which also hosts the [HTTP contract scenarios](https://github.com/theLastOfCats/kotatsu-syncserver-experiments/tree/main/contract-tests).
 
 ## Run
 
@@ -18,7 +18,11 @@ GitHub Actions builds `linux/amd64` and `linux/arm64` images. On `master` it pub
 
 Put it behind an HTTPS reverse proxy. `BASE_URL` is the public origin used in password-reset links and must be an `http://` or `https://` URL. Keep the signing secret (`JWT_SECRET`, at least 32 bytes) and database volume across releases; back up SQLite with its online backup API (or `sqlite3 .backup`), not by copying just the main file while the server is running. An existing bind-mounted directory must be writable by container UID/GID `65532`. The container image runs a Docker `HEALTHCHECK` against `/healthz`.
 
-For a native build, use Rust 1.100 or newer, a C toolchain, and CMake: `cargo build --locked --release`. Native runs bind `127.0.0.1` by default; the container binds `0.0.0.0`. Set `PORT` to override `8080` and `DATABASE_PATH` to set the SQLite path. `DATABASE_DIALECT=mysql` uses `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME`, `DATABASE_USER`, and `DATABASE_PASSWORD` instead.
+For a native build, use Rust 1.100 or newer, a C toolchain, and CMake: `cargo build --locked --release`. Native runs bind `127.0.0.1` by default; the container binds `0.0.0.0`. Set `PORT` to override `8080` and `DATABASE_PATH` to set the SQLite path. `DATABASE_DIALECT=mysql` uses `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME`, `DATABASE_USER`, and `DATABASE_PASSWORD` instead. `DATABASE_DIALECT=postgres` uses the same connection variables with default port `5432`, or a complete `DATABASE_URL` (`postgres://user:password@host:5432/db`) instead.
+
+### Moving between databases
+
+`kotatsu-sync migrate-db [--replace] <source-url> <target-url>` copies users, catalog, and sync data between SQLite, MySQL, and PostgreSQL and creates the schema in the target. URLs are sqlx-style: `sqlite:///path/to/kotatsu.sqlite` (or a plain file path), `mysql://user:password@host:3306/db`, and `postgres://user:password@host:5432/db`. The target must be empty; pass `--replace` to clear an existing target before copying. The source is left untouched. Stop the service before migrating so no writes land after the copy, then point the service at the target and restart.
 
 `ALLOW_NEW_REGISTER=false` disables new accounts without disabling login. Set `TRUSTED_PROXY_IP` only if the reverse proxy has a fixed, dedicated peer IP and overwrites `X-Forwarded-For` with the connecting client's IP. For Caddy, use `header_up X-Forwarded-For {remote_host}` inside `reverse_proxy`. Without a trusted peer configured, the per-IP auth limits use the direct connection address. The global API limit applies in either case.
 
