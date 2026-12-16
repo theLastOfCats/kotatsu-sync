@@ -4,7 +4,7 @@ use std::str::FromStr;
 use sqlx::any::AnyArguments;
 use sqlx::query::Query;
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{Any, AssertSqlSafe, Row, Transaction};
+use sqlx::{Any, AssertSqlSafe, Connection, Row, Transaction};
 
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
@@ -134,8 +134,15 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     let (src, src_dialect) = crate::db::connect_url(source, false).await?;
     let (dst, dst_dialect) = crate::db::connect_url(target, true).await?;
 
-    let mut src_tx = src.begin().await?;
-    if src_dialect == "postgres" || src_dialect == "mysql" {
+    let mut src_conn = src.acquire().await?;
+    if src_dialect == "mysql" {
+        // MySQL rejects SET TRANSACTION once a transaction has started.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *src_conn)
+            .await?;
+    }
+    let mut src_tx = src_conn.begin().await?;
+    if src_dialect == "postgres" {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *src_tx)
             .await?;
@@ -583,8 +590,13 @@ mod tests {
         let _ = std::fs::remove_file(&target);
     }
 
-    async fn reset_postgres(url: &str) -> Result<()> {
-        let (pool, _) = crate::db::connect_url(url, false).await?;
+    async fn reset_database(url: &str) -> Result<()> {
+        let (pool, dialect) = crate::db::connect_url(url, false).await?;
+        let cascade = if crate::db::is_postgres(&dialect) {
+            " CASCADE"
+        } else {
+            ""
+        };
         for table in [
             "sync_favourites",
             "sync_history",
@@ -597,7 +609,7 @@ mod tests {
             "schema_version",
         ] {
             sqlx::query(AssertSqlSafe(format!(
-                "DROP TABLE IF EXISTS {table} CASCADE"
+                "DROP TABLE IF EXISTS {table}{cascade}"
             )))
             .execute(&pool)
             .await?;
@@ -614,7 +626,7 @@ mod tests {
         let source = temp_path("pg-source");
         let target = temp_path("pg-target");
         seed(&source).await.expect("seed source");
-        reset_postgres(&postgres_url).await.expect("reset postgres");
+        reset_database(&postgres_url).await.expect("reset postgres");
 
         run(&source.to_string_lossy(), &postgres_url, false)
             .await
@@ -653,6 +665,59 @@ mod tests {
         verify_seeded(&tpool, &tdialect, 2)
             .await
             .expect("verify sqlite rows");
+        tpool.close().await;
+
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[tokio::test]
+    async fn migrates_sqlite_to_mysql_and_back_when_configured() {
+        let Ok(mysql_url) = std::env::var("KOTATSU_TEST_MYSQL_URL") else {
+            return;
+        };
+        let source = temp_path("mysql-source");
+        let target = temp_path("mysql-target");
+        seed(&source).await.expect("seed source");
+        reset_database(&mysql_url).await.expect("reset mysql");
+
+        run(&source.to_string_lossy(), &mysql_url, false)
+            .await
+            .expect("sqlite to mysql");
+        let (pool, dialect) = crate::db::connect_url(&mysql_url, false)
+            .await
+            .expect("open mysql");
+        assert_eq!(dialect, "mysql");
+        verify_seeded(&pool, &dialect, 1)
+            .await
+            .expect("verify mysql rows");
+        crate::db::query(
+            &dialect,
+            "INSERT INTO users (email, password_hash) VALUES (?, ?)",
+        )
+        .bind("next@example.org")
+        .bind("hash2")
+        .execute(&pool)
+        .await
+        .expect("insert after mysql migration");
+        let next = crate::db::query(&dialect, "SELECT id FROM users WHERE email = ?")
+            .bind("next@example.org")
+            .fetch_one(&pool)
+            .await
+            .expect("next mysql user");
+        assert_eq!(next.try_get::<i64, _>("id").expect("id"), 8);
+        pool.close().await;
+
+        run(&mysql_url, &target.to_string_lossy(), false)
+            .await
+            .expect("mysql to sqlite");
+        let (tpool, tdialect) = crate::db::connect_url(&target.to_string_lossy(), false)
+            .await
+            .expect("open sqlite target");
+        assert_eq!(tdialect, "sqlite");
+        verify_seeded(&tpool, &tdialect, 2)
+            .await
+            .expect("verify sqlite rows from mysql");
         tpool.close().await;
 
         let _ = std::fs::remove_file(&source);

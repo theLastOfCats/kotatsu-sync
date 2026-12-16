@@ -87,6 +87,18 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      mariadb:
+        image: mirror.gcr.io/library/mariadb:11.8
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: kotatsu_test
+          MARIADB_USER: kotatsu
+          MARIADB_PASSWORD: kotatsu
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -102,6 +114,7 @@ jobs:
       - name: Run tests
         env:
           KOTATSU_TEST_POSTGRES_URL: postgres://kotatsu:kotatsu@postgres:5432/kotatsu_test
+          KOTATSU_TEST_MYSQL_URL: mysql://kotatsu:kotatsu@mariadb:3306/kotatsu_test
         run: cargo test --locked
 
   publish:
