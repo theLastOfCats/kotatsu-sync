@@ -148,7 +148,7 @@ async fn attach_tags<'a>(
             "SELECT mt.manga_id, t.doc FROM sync_manga_tags mt JOIN sync_tags t ON t.tag_id = mt.tag_id WHERE mt.manga_id IN ({}) ORDER BY mt.manga_id, mt.tag_id",
             crate::db::list_placeholders(dialect, chunk.len())
         );
-        let mut query = crate::db::query_owned(dialect, sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         for id in chunk {
             query = query.bind(*id);
         }
@@ -281,7 +281,7 @@ async fn save_manga<'a>(
                 " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
             )
         );
-        let mut query = crate::db::query_owned(dialect, sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         for (id, doc) in chunk {
             query = query.bind(*id).bind(doc.as_str());
         }
@@ -303,7 +303,7 @@ async fn save_manga<'a>(
                 " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
             )
         );
-        let mut query = crate::db::query_owned(dialect, sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         for (id, doc) in chunk {
             query = query.bind(*id).bind(doc.as_str());
         }
@@ -328,7 +328,7 @@ async fn save_manga<'a>(
                 " ON DUPLICATE KEY UPDATE tag_id = VALUES(tag_id)",
             )
         );
-        let mut query = crate::db::query_owned(dialect, sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         for (manga_id, tag_id) in chunk {
             query = query.bind(*manga_id).bind(*tag_id);
         }
@@ -357,7 +357,7 @@ async fn save_history(
                 " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
             )
         );
-        let mut query = crate::db::query_owned(dialect, sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         for (id, doc) in chunk {
             query = query.bind(user_id).bind(*id).bind(doc.as_str());
         }
@@ -386,7 +386,7 @@ async fn save_categories(
                 " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
             )
         );
-        let mut query = crate::db::query_owned(dialect, sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         for (id, doc) in chunk {
             query = query.bind(user_id).bind(i64::from(*id)).bind(doc.as_str());
         }
@@ -415,7 +415,7 @@ async fn save_favourites(
                 " ON DUPLICATE KEY UPDATE doc = VALUES(doc)",
             )
         );
-        let mut query = crate::db::query_owned(dialect, sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         for (manga, category, doc) in chunk {
             query = query
                 .bind(user_id)
@@ -530,9 +530,6 @@ pub async fn history(
         // JSON cannot round-trip non-finite floats. Keep the storage readback
         // (and rollback on decode failure) if encoding could have changed one.
         let reuse = !manga_changed
-            && changed
-                .values()
-                .all(|row| row.scroll.is_finite() && row.percent.is_finite())
             && patch_snapshot(
                 &mut old,
                 changed,

@@ -15,7 +15,7 @@ on:
 
 concurrency:
   group: image-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE: ghcr.io/thelastofcats/kotatsu-sync
@@ -75,6 +75,18 @@ jobs:
     container: mirror.gcr.io/library/rust:1.100.0-trixie
     permissions:
       contents: read
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:19
+        env:
+          POSTGRES_USER: kotatsu
+          POSTGRES_PASSWORD: kotatsu
+          POSTGRES_DB: kotatsu_test
+        options: >-
+          --health-cmd "pg_isready -U kotatsu -d kotatsu_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,6 +100,8 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run tests
+        env:
+          KOTATSU_TEST_POSTGRES_URL: postgres://kotatsu:kotatsu@postgres:5432/kotatsu_test
         run: cargo test --locked
 
   publish:

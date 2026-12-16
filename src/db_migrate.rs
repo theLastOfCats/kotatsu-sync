@@ -1,6 +1,10 @@
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
 use sqlx::any::AnyArguments;
 use sqlx::query::Query;
-use sqlx::{Any, AnyPool, AssertSqlSafe, Row, Transaction};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{Any, AssertSqlSafe, Row, Transaction};
 
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
@@ -39,7 +43,7 @@ async fn insert_rows(
             columns.join(", "),
             crate::db::values_placeholders(dialect, chunk.len(), width)
         );
-        let mut query = crate::db::query_owned(dialect, sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         for row in chunk {
             debug_assert_eq!(row.len(), width);
             for param in row {
@@ -52,13 +56,12 @@ async fn insert_rows(
 }
 
 async fn read_docs(
-    pool: &AnyPool,
-    dialect: &str,
+    tx: &mut Transaction<'_, Any>,
     table: &str,
     id_column: &str,
 ) -> Result<Vec<Vec<Param>>> {
     let sql = format!("SELECT {id_column}, doc FROM {table} ORDER BY {id_column}");
-    let rows = crate::db::query_owned(dialect, sql).fetch_all(pool).await?;
+    let rows = sqlx::query(AssertSqlSafe(sql)).fetch_all(&mut **tx).await?;
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         result.push(vec![
@@ -70,14 +73,13 @@ async fn read_docs(
 }
 
 async fn read_user_docs(
-    pool: &AnyPool,
-    dialect: &str,
+    tx: &mut Transaction<'_, Any>,
     table: &str,
     id_column: &str,
 ) -> Result<Vec<Vec<Param>>> {
     let sql =
         format!("SELECT user_id, {id_column}, doc FROM {table} ORDER BY user_id, {id_column}");
-    let rows = crate::db::query_owned(dialect, sql).fetch_all(pool).await?;
+    let rows = sqlx::query(AssertSqlSafe(sql)).fetch_all(&mut **tx).await?;
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         result.push(vec![
@@ -89,16 +91,58 @@ async fn read_user_docs(
     Ok(result)
 }
 
+fn sqlite_file(raw: &str) -> Option<PathBuf> {
+    if raw == ":memory:" || raw.contains(":memory:") {
+        return None;
+    }
+    let options = if raw.starts_with("sqlite:") {
+        SqliteConnectOptions::from_str(raw).ok()?
+    } else {
+        SqliteConnectOptions::new().filename(raw)
+    };
+    Some(options.get_filename().to_path_buf())
+}
+
+fn normalized_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let Some(name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match std::fs::canonicalize(parent) {
+        Ok(base) => base.join(name),
+        Err(_) => std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+    }
+}
+
+fn same_sqlite_file(source: &str, target: &str) -> bool {
+    match (sqlite_file(source), sqlite_file(target)) {
+        (Some(source), Some(target)) => normalized_path(&source) == normalized_path(&target),
+        _ => false,
+    }
+}
+
 pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
-    if source == target {
+    if source == target || same_sqlite_file(source, target) {
         return Err("source and target database URLs must differ".into());
     }
     let (src, src_dialect) = crate::db::connect_url(source, false).await?;
     let (dst, dst_dialect) = crate::db::connect_url(target, true).await?;
 
+    let mut src_tx = src.begin().await?;
+    if src_dialect == "postgres" || src_dialect == "mysql" {
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *src_tx)
+            .await?;
+    }
     let source_version: Option<i64> =
-        match crate::db::query(&src_dialect, "SELECT version FROM schema_version LIMIT 1")
-            .fetch_optional(&src)
+        match sqlx::query("SELECT version FROM schema_version LIMIT 1")
+            .fetch_optional(&mut *src_tx)
             .await
         {
             Ok(row) => row.map(|row| row.try_get("version")).transpose()?,
@@ -110,6 +154,13 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     if source_version > crate::db::SCHEMA_VERSION {
         return Err(format!(
             "source schema version {source_version} is newer than supported {}",
+            crate::db::SCHEMA_VERSION
+        )
+        .into());
+    }
+    if source_version < crate::db::SCHEMA_VERSION {
+        return Err(format!(
+            "source schema version {source_version} is older than supported {}; start the current server against the source once to migrate it first",
             crate::db::SCHEMA_VERSION
         )
         .into());
@@ -158,11 +209,10 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
         }
     }
 
-    let users_rows = crate::db::query(
-        &src_dialect,
+    let users_rows = sqlx::query(
         "SELECT id, email, password_hash, reset_hash, reset_expires_at, token_version FROM users ORDER BY id",
     )
-    .fetch_all(&src)
+    .fetch_all(&mut *src_tx)
     .await?;
     let mut users = Vec::with_capacity(users_rows.len());
     for row in users_rows {
@@ -197,8 +247,9 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     )
     .await?;
     println!("users: {}", users.len());
+    drop(users);
 
-    let manga = read_docs(&src, &src_dialect, "sync_manga", "manga_id").await?;
+    let manga = read_docs(&mut src_tx, "sync_manga", "manga_id").await?;
     insert_rows(
         &mut tx,
         &dst_dialect,
@@ -208,8 +259,9 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     )
     .await?;
     println!("sync_manga: {}", manga.len());
+    drop(manga);
 
-    let tags = read_docs(&src, &src_dialect, "sync_tags", "tag_id").await?;
+    let tags = read_docs(&mut src_tx, "sync_tags", "tag_id").await?;
     insert_rows(
         &mut tx,
         &dst_dialect,
@@ -219,13 +271,12 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     )
     .await?;
     println!("sync_tags: {}", tags.len());
+    drop(tags);
 
-    let links = crate::db::query(
-        &src_dialect,
-        "SELECT manga_id, tag_id FROM sync_manga_tags ORDER BY manga_id, tag_id",
-    )
-    .fetch_all(&src)
-    .await?;
+    let links =
+        sqlx::query("SELECT manga_id, tag_id FROM sync_manga_tags ORDER BY manga_id, tag_id")
+            .fetch_all(&mut *src_tx)
+            .await?;
     let mut manga_tags = Vec::with_capacity(links.len());
     for row in links {
         manga_tags.push(vec![
@@ -242,13 +293,12 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     )
     .await?;
     println!("sync_manga_tags: {}", manga_tags.len());
+    drop(manga_tags);
 
-    let meta = crate::db::query(
-        &src_dialect,
-        "SELECT user_id, favourites_ts, history_ts FROM sync_meta ORDER BY user_id",
-    )
-    .fetch_all(&src)
-    .await?;
+    let meta =
+        sqlx::query("SELECT user_id, favourites_ts, history_ts FROM sync_meta ORDER BY user_id")
+            .fetch_all(&mut *src_tx)
+            .await?;
     let mut meta_rows = Vec::with_capacity(meta.len());
     for row in meta {
         meta_rows.push(vec![
@@ -266,8 +316,9 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     )
     .await?;
     println!("sync_meta: {}", meta_rows.len());
+    drop(meta_rows);
 
-    let history = read_user_docs(&src, &src_dialect, "sync_history", "manga_id").await?;
+    let history = read_user_docs(&mut src_tx, "sync_history", "manga_id").await?;
     insert_rows(
         &mut tx,
         &dst_dialect,
@@ -277,8 +328,9 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     )
     .await?;
     println!("sync_history: {}", history.len());
+    drop(history);
 
-    let categories = read_user_docs(&src, &src_dialect, "sync_categories", "category_id").await?;
+    let categories = read_user_docs(&mut src_tx, "sync_categories", "category_id").await?;
     insert_rows(
         &mut tx,
         &dst_dialect,
@@ -288,12 +340,12 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     )
     .await?;
     println!("sync_categories: {}", categories.len());
+    drop(categories);
 
-    let favourites_rows = crate::db::query(
-        &src_dialect,
+    let favourites_rows = sqlx::query(
         "SELECT user_id, manga_id, category_id, doc FROM sync_favourites ORDER BY user_id, manga_id, category_id",
     )
-    .fetch_all(&src)
+    .fetch_all(&mut *src_tx)
     .await?;
     let mut favourites = Vec::with_capacity(favourites_rows.len());
     for row in favourites_rows {
@@ -313,33 +365,27 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     )
     .await?;
     println!("sync_favourites: {}", favourites.len());
-
-    sqlx::query(AssertSqlSafe("DELETE FROM schema_version".to_owned()))
-        .execute(&mut *tx)
-        .await?;
-    crate::db::query_owned(
-        &dst_dialect,
-        "INSERT INTO schema_version (version) VALUES (?)".to_owned(),
-    )
-    .bind(source_version)
-    .execute(&mut *tx)
-    .await?;
+    drop(favourites);
 
     if crate::db::is_postgres(&dst_dialect) {
-        sqlx::query("SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE((SELECT MAX(id) FROM users), 1), (SELECT COUNT(*) > 0 FROM users))")
+        sqlx::query("SELECT setval(pg_get_serial_sequence('users', 'id'), GREATEST(COALESCE((SELECT MAX(id) FROM users), 1), 1), (SELECT COUNT(*) > 0 FROM users))")
             .fetch_one(&mut *tx)
             .await?;
     }
 
+    src_tx.commit().await?;
     tx.commit().await?;
-    println!("migration complete: {source} -> {target}");
+    println!(
+        "migration complete: {} -> {}",
+        crate::db::redact_url(source),
+        crate::db::redact_url(target)
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_path(label: &str) -> PathBuf {
@@ -364,8 +410,8 @@ mod tests {
         .bind(7_i64)
         .bind("user@example.org")
         .bind("hash")
-        .bind(Option::<String>::None)
-        .bind(Option::<i64>::None)
+        .bind(Some("reset-digest"))
+        .bind(Some(123456_i64))
         .bind(3_i64)
         .execute(&pool)
         .await?;
@@ -388,6 +434,22 @@ mod tests {
         .await?;
         crate::db::query(
             &dialect,
+            "INSERT INTO sync_tags (tag_id, doc) VALUES (?, ?)",
+        )
+        .bind(5_i64)
+        .bind("{\"tag_id\":5}")
+        .execute(&pool)
+        .await?;
+        crate::db::query(
+            &dialect,
+            "INSERT INTO sync_manga_tags (manga_id, tag_id) VALUES (?, ?)",
+        )
+        .bind(42_i64)
+        .bind(5_i64)
+        .execute(&pool)
+        .await?;
+        crate::db::query(
+            &dialect,
             "INSERT INTO sync_history (user_id, manga_id, doc) VALUES (?, ?, ?)",
         )
         .bind(7_i64)
@@ -395,8 +457,85 @@ mod tests {
         .bind("{\"page\":1}")
         .execute(&pool)
         .await?;
+        crate::db::query(
+            &dialect,
+            "INSERT INTO sync_categories (user_id, category_id, doc) VALUES (?, ?, ?)",
+        )
+        .bind(7_i64)
+        .bind(3_i64)
+        .bind("{\"title\":\"Main\"}")
+        .execute(&pool)
+        .await?;
+        crate::db::query(
+            &dialect,
+            "INSERT INTO sync_favourites (user_id, manga_id, category_id, doc) VALUES (?, ?, ?, ?)",
+        )
+        .bind(7_i64)
+        .bind(42_i64)
+        .bind(3_i64)
+        .bind("{\"sort_key\":1}")
+        .execute(&pool)
+        .await?;
         pool.close().await;
         Ok(())
+    }
+
+    async fn count_rows(pool: &sqlx::AnyPool, dialect: &str, table: &str) -> Result<i64> {
+        let sql = format!("SELECT COUNT(*) AS total FROM {table}");
+        let row = sqlx::query(AssertSqlSafe(sql)).fetch_one(pool).await?;
+        let _ = dialect;
+        Ok(row.try_get("total")?)
+    }
+
+    async fn verify_seeded(pool: &sqlx::AnyPool, dialect: &str, expected_users: i64) -> Result<()> {
+        let user = crate::db::query(
+            dialect,
+            "SELECT email, password_hash, reset_hash, reset_expires_at, token_version FROM users WHERE id = ?",
+        )
+        .bind(7_i64)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(user.try_get::<String, _>("email")?, "user@example.org");
+        assert_eq!(user.try_get::<String, _>("password_hash")?, "hash");
+        assert_eq!(
+            user.try_get::<Option<String>, _>("reset_hash")?,
+            Some("reset-digest".into())
+        );
+        assert_eq!(
+            user.try_get::<Option<i64>, _>("reset_expires_at")?,
+            Some(123456)
+        );
+        assert_eq!(user.try_get::<i64, _>("token_version")?, 3);
+        assert_eq!(count_rows(pool, dialect, "users").await?, expected_users);
+        assert_eq!(count_rows(pool, dialect, "sync_meta").await?, 1);
+        assert_eq!(count_rows(pool, dialect, "sync_manga").await?, 1);
+        assert_eq!(count_rows(pool, dialect, "sync_tags").await?, 1);
+        assert_eq!(count_rows(pool, dialect, "sync_manga_tags").await?, 1);
+        assert_eq!(count_rows(pool, dialect, "sync_history").await?, 1);
+        assert_eq!(count_rows(pool, dialect, "sync_categories").await?, 1);
+        assert_eq!(count_rows(pool, dialect, "sync_favourites").await?, 1);
+        let meta = crate::db::query(
+            dialect,
+            "SELECT favourites_ts, history_ts FROM sync_meta WHERE user_id = ?",
+        )
+        .bind(7_i64)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(meta.try_get::<i64, _>("favourites_ts")?, 11);
+        assert_eq!(meta.try_get::<i64, _>("history_ts")?, 22);
+        Ok(())
+    }
+
+    #[test]
+    fn detects_same_sqlite_path_spellings() {
+        let path = temp_path("same");
+        let alternate = format!(
+            "{}/./{}",
+            path.parent().expect("parent").display(),
+            path.file_name().expect("file name").to_string_lossy()
+        );
+        assert!(same_sqlite_file(&path.to_string_lossy(), &alternate));
+        assert!(!same_sqlite_file("/tmp/one.sqlite", "/tmp/two.sqlite"));
     }
 
     #[tokio::test]
@@ -411,30 +550,25 @@ mod tests {
         let (pool, dialect) = crate::db::connect_url(&target.to_string_lossy(), false)
             .await
             .expect("open target");
-        let user = crate::db::query(
-            &dialect,
-            "SELECT email, token_version FROM users WHERE id = ?",
-        )
-        .bind(7_i64)
-        .fetch_one(&pool)
-        .await
-        .expect("migrated user");
-        let email: String = user.try_get("email").expect("email");
-        let version: i64 = user.try_get("token_version").expect("version");
-        assert_eq!(email, "user@example.org");
-        assert_eq!(version, 3);
+        verify_seeded(&pool, &dialect, 1)
+            .await
+            .expect("verify migrated rows");
 
-        let history_count: i64 = crate::db::query(
+        crate::db::query(
             &dialect,
-            "SELECT COUNT(*) AS total FROM sync_history WHERE user_id = ?",
+            "INSERT INTO users (email, password_hash) VALUES (?, ?)",
         )
-        .bind(7_i64)
-        .fetch_one(&pool)
+        .bind("next@example.org")
+        .bind("hash2")
+        .execute(&pool)
         .await
-        .expect("history count")
-        .try_get("total")
-        .expect("count value");
-        assert_eq!(history_count, 1);
+        .expect("insert after migration");
+        let next = crate::db::query(&dialect, "SELECT id FROM users WHERE email = ?")
+            .bind("next@example.org")
+            .fetch_one(&pool)
+            .await
+            .expect("next user");
+        assert_eq!(next.try_get::<i64, _>("id").expect("id"), 8);
         pool.close().await;
 
         let error = run(&source.to_string_lossy(), &target.to_string_lossy(), false)
@@ -444,6 +578,82 @@ mod tests {
         run(&source.to_string_lossy(), &target.to_string_lossy(), true)
             .await
             .expect("replace target");
+
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    async fn reset_postgres(url: &str) -> Result<()> {
+        let (pool, _) = crate::db::connect_url(url, false).await?;
+        for table in [
+            "sync_favourites",
+            "sync_history",
+            "sync_categories",
+            "sync_meta",
+            "sync_manga_tags",
+            "sync_tags",
+            "sync_manga",
+            "users",
+            "schema_version",
+        ] {
+            sqlx::query(AssertSqlSafe(format!(
+                "DROP TABLE IF EXISTS {table} CASCADE"
+            )))
+            .execute(&pool)
+            .await?;
+        }
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migrates_sqlite_to_postgres_and_back_when_configured() {
+        let Ok(postgres_url) = std::env::var("KOTATSU_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let source = temp_path("pg-source");
+        let target = temp_path("pg-target");
+        seed(&source).await.expect("seed source");
+        reset_postgres(&postgres_url).await.expect("reset postgres");
+
+        run(&source.to_string_lossy(), &postgres_url, false)
+            .await
+            .expect("sqlite to postgres");
+        let (pool, dialect) = crate::db::connect_url(&postgres_url, false)
+            .await
+            .expect("open postgres");
+        assert_eq!(dialect, "postgres");
+        verify_seeded(&pool, &dialect, 1)
+            .await
+            .expect("verify postgres rows");
+        crate::db::query(
+            &dialect,
+            "INSERT INTO users (email, password_hash) VALUES (?, ?)",
+        )
+        .bind("next@example.org")
+        .bind("hash2")
+        .execute(&pool)
+        .await
+        .expect("insert after postgres migration");
+        let next = crate::db::query(&dialect, "SELECT id FROM users WHERE email = ?")
+            .bind("next@example.org")
+            .fetch_one(&pool)
+            .await
+            .expect("next postgres user");
+        assert_eq!(next.try_get::<i64, _>("id").expect("id"), 8);
+        pool.close().await;
+
+        run(&postgres_url, &target.to_string_lossy(), false)
+            .await
+            .expect("postgres to sqlite");
+        let (tpool, tdialect) = crate::db::connect_url(&target.to_string_lossy(), false)
+            .await
+            .expect("open sqlite target");
+        assert_eq!(tdialect, "sqlite");
+        verify_seeded(&tpool, &tdialect, 2)
+            .await
+            .expect("verify sqlite rows");
+        tpool.close().await;
 
         let _ = std::fs::remove_file(&source);
         let _ = std::fs::remove_file(&target);

@@ -44,14 +44,6 @@ pub(crate) fn query(dialect: &str, sql: &'static str) -> Query<'static, Any, Any
     }
 }
 
-pub(crate) fn query_owned(dialect: &str, sql: String) -> Query<'static, Any, AnyArguments> {
-    if is_postgres(dialect) {
-        sqlx::query(AssertSqlSafe(rewrite_placeholders(&sql)))
-    } else {
-        sqlx::query(AssertSqlSafe(sql))
-    }
-}
-
 pub(crate) fn list_placeholders(dialect: &str, count: usize) -> String {
     let mut output = String::new();
     for index in 0..count {
@@ -93,6 +85,19 @@ pub(crate) fn values_placeholders(dialect: &str, rows: usize, columns: usize) ->
     output
 }
 
+pub(crate) fn redact_url(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => raw.to_owned(),
+    }
+}
+
 pub fn dialect_from_url(url: &str) -> Result<String, Box<dyn std::error::Error>> {
     if !url.contains("://") || url.starts_with("sqlite:") {
         Ok("sqlite".into())
@@ -101,12 +106,33 @@ pub fn dialect_from_url(url: &str) -> Result<String, Box<dyn std::error::Error>>
     } else if url.starts_with("mysql://") {
         Ok("mysql".into())
     } else {
+        let scheme = url.split_once(':').map(|(scheme, _)| scheme).unwrap_or("");
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("unsupported database URL: {url}"),
+            format!("unsupported database URL scheme: {scheme}"),
         )
         .into())
     }
+}
+
+fn normalize_dialect(raw: &str) -> Result<String, Box<dyn std::error::Error>> {
+    match raw {
+        "sqlite" | "mysql" => Ok(raw.to_owned()),
+        "postgres" | "postgresql" => Ok("postgres".into()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "DATABASE_DIALECT must be sqlite, mysql, or postgres",
+        )
+        .into()),
+    }
+}
+
+fn network_pool_options() -> AnyPoolOptions {
+    AnyPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(60))
+        .max_lifetime(Some(Duration::from_secs(1800)))
+        .idle_timeout(Some(Duration::from_secs(600)))
+        .max_connections(16)
 }
 
 pub async fn connect_url(
@@ -125,76 +151,91 @@ pub async fn connect_url(
     } else {
         raw.to_owned()
     };
-    let options = AnyPoolOptions::new()
-        .acquire_timeout(Duration::from_secs(60))
-        .max_lifetime(None)
-        .idle_timeout(None)
-        .max_connections(if dialect == "sqlite" { 1 } else { 16 });
     let options = if dialect == "sqlite" {
-        options.after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query("PRAGMA busy_timeout = 30000")
-                    .execute(&mut *conn)
-                    .await?;
-                sqlx::query("PRAGMA foreign_keys = ON")
-                    .execute(&mut *conn)
-                    .await?;
-                Ok(())
+        AnyPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(60))
+            .max_lifetime(None)
+            .idle_timeout(None)
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("PRAGMA busy_timeout = 30000")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("PRAGMA foreign_keys = ON")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
             })
-        })
     } else {
-        options
+        network_pool_options()
     };
     let pool = options.connect(&database_url).await?;
     Ok((pool, dialect))
 }
 
 pub async fn connect() -> Result<(AnyPool, String), Box<dyn std::error::Error>> {
-    let dialect = env::var("DATABASE_DIALECT").unwrap_or_else(|_| "sqlite".into());
+    sqlx::any::install_default_drivers();
+    let explicit_dialect = env::var("DATABASE_DIALECT").ok();
+    let database_url = env::var("DATABASE_URL").ok();
+    let dialect = match (explicit_dialect.as_deref(), database_url.as_deref()) {
+        (Some(raw), _) => normalize_dialect(raw)?,
+        (None, Some(url)) => dialect_from_url(url)?,
+        (None, None) => "sqlite".to_owned(),
+    };
+    if let Some(url) = database_url {
+        let url_dialect = dialect_from_url(&url)?;
+        if url_dialect != dialect {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DATABASE_URL dialect does not match DATABASE_DIALECT",
+            )
+            .into());
+        }
+        return match dialect.as_str() {
+            "sqlite" => {
+                let options = if url.starts_with("sqlite:") {
+                    SqliteConnectOptions::from_str(&url)?
+                } else {
+                    SqliteConnectOptions::new().filename(&url)
+                };
+                let url = options.create_if_missing(true).to_url_lossy().to_string();
+                connect_sqlite_url(&url).await
+            }
+            _ => {
+                let pool = network_pool_options().connect(&url).await?;
+                Ok((pool, dialect))
+            }
+        };
+    }
     match dialect.as_str() {
         "sqlite" => {
             let path = env::var("DATABASE_PATH").unwrap_or_else(|_| "kotatsu.sqlite".into());
             connect_sqlite(&path).await
         }
         "postgres" => {
-            sqlx::any::install_default_drivers();
-            let options = AnyPoolOptions::new()
-                .acquire_timeout(Duration::from_secs(60))
-                .max_lifetime(None)
-                .idle_timeout(None)
-                .max_connections(16);
-            let url = if let Ok(url) = env::var("DATABASE_URL") {
-                url
-            } else {
-                let host = env::var("DATABASE_HOST").unwrap_or_else(|_| "localhost".into());
-                let port = env::var("DATABASE_PORT")
-                    .unwrap_or_else(|_| "5432".into())
-                    .parse::<u16>()?;
-                let user = env::var("DATABASE_USER").unwrap_or_else(|_| "kotatsu".into());
-                let password = env::var("DATABASE_PASSWORD").unwrap_or_default();
-                let name = env::var("DATABASE_NAME").unwrap_or_else(|_| "kotatsu_db".into());
-                let mut url = Url::parse("postgres://localhost/")?;
-                url.set_host(Some(&host))
-                    .map_err(|_| io::Error::other("invalid DATABASE_HOST"))?;
-                url.set_port(Some(port))
-                    .map_err(|_| io::Error::other("invalid DATABASE_PORT"))?;
-                url.set_username(&user)
-                    .map_err(|_| io::Error::other("invalid DATABASE_USER"))?;
-                url.set_password(Some(&password))
-                    .map_err(|_| io::Error::other("invalid DATABASE_PASSWORD"))?;
-                url.set_path(&name);
-                url.to_string()
-            };
-            let pool = options.connect(&url).await?;
+            let host = env::var("DATABASE_HOST").unwrap_or_else(|_| "localhost".into());
+            let port = env::var("DATABASE_PORT")
+                .unwrap_or_else(|_| "5432".into())
+                .parse::<u16>()?;
+            let user = env::var("DATABASE_USER").unwrap_or_else(|_| "kotatsu".into());
+            let password = env::var("DATABASE_PASSWORD").unwrap_or_default();
+            let name = env::var("DATABASE_NAME").unwrap_or_else(|_| "kotatsu_db".into());
+            let mut url = Url::parse("postgres://localhost/")?;
+            url.set_host(Some(&host))
+                .map_err(|_| io::Error::other("invalid DATABASE_HOST"))?;
+            url.set_port(Some(port))
+                .map_err(|_| io::Error::other("invalid DATABASE_PORT"))?;
+            url.set_username(&user)
+                .map_err(|_| io::Error::other("invalid DATABASE_USER"))?;
+            url.set_password(Some(&password))
+                .map_err(|_| io::Error::other("invalid DATABASE_PASSWORD"))?;
+            url.set_path(&name);
+            let pool = network_pool_options().connect(url.as_str()).await?;
             Ok((pool, dialect))
         }
         "mysql" => {
-            sqlx::any::install_default_drivers();
-            let options = AnyPoolOptions::new()
-                .acquire_timeout(Duration::from_secs(60))
-                .max_lifetime(None)
-                .idle_timeout(None)
-                .max_connections(16);
             let host = env::var("DATABASE_HOST").unwrap_or_else(|_| "localhost".into());
             let port = env::var("DATABASE_PORT")
                 .unwrap_or_else(|_| "3306".into())
@@ -212,21 +253,16 @@ pub async fn connect() -> Result<(AnyPool, String), Box<dyn std::error::Error>> 
             url.set_password(Some(&password))
                 .map_err(|_| io::Error::other("invalid DATABASE_PASSWORD"))?;
             url.set_path(&name);
-            let pool = options.connect(url.as_str()).await?;
+            let pool = network_pool_options().connect(url.as_str()).await?;
             Ok((pool, dialect))
         }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "DATABASE_DIALECT must be sqlite, mysql, or postgres",
-        )
-        .into()),
+        _ => unreachable!("normalize_dialect validates the dialect"),
     }
 }
 
-pub(crate) async fn connect_sqlite(
-    path: &str,
+async fn connect_sqlite_url(
+    database_url: &str,
 ) -> Result<(AnyPool, String), Box<dyn std::error::Error>> {
-    sqlx::any::install_default_drivers();
     let options = AnyPoolOptions::new()
         .acquire_timeout(Duration::from_secs(60))
         .max_lifetime(None)
@@ -249,6 +285,14 @@ pub(crate) async fn connect_sqlite(
                 Ok(())
             })
         });
+    let pool = options.connect(database_url).await?;
+    Ok((pool, "sqlite".to_owned()))
+}
+
+pub(crate) async fn connect_sqlite(
+    path: &str,
+) -> Result<(AnyPool, String), Box<dyn std::error::Error>> {
+    sqlx::any::install_default_drivers();
     let database_url = if path == ":memory:" {
         "sqlite::memory:".to_owned()
     } else {
@@ -258,8 +302,7 @@ pub(crate) async fn connect_sqlite(
             .to_url_lossy()
             .to_string()
     };
-    let pool = options.connect(&database_url).await?;
-    Ok((pool, "sqlite".to_owned()))
+    connect_sqlite_url(&database_url).await
 }
 
 /// Current database schema version. Bump this and add a migration step in
@@ -305,7 +348,7 @@ pub async fn migrate(pool: &AnyPool, dialect: &str) -> Result<(), sqlx::Error> {
     } else if dialect == "mysql" {
         "CREATE TABLE IF NOT EXISTS users (\
             id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,\
-            email VARCHAR(320) NOT NULL UNIQUE,\
+            email VARCHAR(320) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL UNIQUE,\
             password_hash VARCHAR(255) NOT NULL,\
             reset_hash VARCHAR(64),\
             reset_expires_at BIGINT,\
@@ -330,21 +373,23 @@ pub async fn migrate(pool: &AnyPool, dialect: &str) -> Result<(), sqlx::Error> {
     }
     // Login normalizes addresses with the same Unicode lowercase, so
     // stored addresses must match it exactly. SQL LOWER/TRIM would only
-    // cover ASCII in SQLite. Fails fast on a unique collision between
-    // addresses that normalize alike instead of merging accounts.
-    let rows = sqlx::query("SELECT id, email FROM users")
-        .fetch_all(pool)
-        .await?;
-    for row in rows {
-        let email: String = row.try_get("email")?;
-        let normalized = crate::auth::normalize_email(&email);
-        if normalized != email {
-            let id: i64 = row.try_get("id")?;
-            query(dialect, "UPDATE users SET email = ? WHERE id = ?")
-                .bind(&normalized)
-                .bind(id)
-                .execute(pool)
-                .await?;
+    // cover ASCII in SQLite. This normalization runs only when migrating
+    // from an older schema, not on every startup.
+    if stored_version.is_none_or(|version| version < SCHEMA_VERSION) {
+        let rows = sqlx::query("SELECT id, email FROM users")
+            .fetch_all(pool)
+            .await?;
+        for row in rows {
+            let email: String = row.try_get("email")?;
+            let normalized = crate::auth::normalize_email(&email);
+            if normalized != email {
+                let id: i64 = row.try_get("id")?;
+                query(dialect, "UPDATE users SET email = ? WHERE id = ?")
+                    .bind(&normalized)
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+            }
         }
     }
     match stored_version {
@@ -395,6 +440,27 @@ mod tests {
         assert_eq!(values_placeholders("mysql", 2, 2), "(?, ?), (?, ?)");
     }
 
+    #[test]
+    fn redacts_database_credentials_from_display_strings() {
+        assert_eq!(
+            redact_url("postgres://user:secret@db.example.org:5432/kotatsu?password=hidden"),
+            "postgres://db.example.org:5432/kotatsu"
+        );
+        assert_eq!(
+            redact_url("mysql://user:secret@mysql.example.org/db"),
+            "mysql://mysql.example.org/db"
+        );
+        assert_eq!(redact_url("/tmp/kotatsu.sqlite"), "/tmp/kotatsu.sqlite");
+        assert_eq!(
+            dialect_from_url("postgresql://user:secret@host/db").expect("postgres url"),
+            "postgres"
+        );
+        let error = dialect_from_url("oracle://user:secret@host/db")
+            .expect_err("unknown scheme")
+            .to_string();
+        assert!(!error.contains("secret"), "error must not leak credentials");
+    }
+
     #[tokio::test]
     async fn migrate_normalizes_stored_email_with_unicode_lowercase() {
         let (pool, dialect) = memory_pool().await;
@@ -404,6 +470,10 @@ mod tests {
             .execute(&pool)
             .await
             .expect("insert unnormalized user");
+        sqlx::query("UPDATE schema_version SET version = 0")
+            .execute(&pool)
+            .await
+            .expect("simulate older schema");
         migrate(&pool, &dialect).await.expect("second migrate");
         assert_eq!(stored_email(&pool).await, "üser@example.com");
     }

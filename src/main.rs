@@ -19,7 +19,7 @@ use axum::{
 use sqlx::AnyPool;
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -31,6 +31,7 @@ use tower_http::{
     compression::CompressionLayer,
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
 };
+use tracing::Instrument;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -53,6 +54,24 @@ async fn healthz(State(state): State<AppState>) -> Response {
     }
 }
 
+fn healthcheck_ip(bind: Option<&str>) -> IpAddr {
+    match bind.and_then(|value| value.parse::<IpAddr>().ok()) {
+        Some(IpAddr::V4(ip)) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Some(IpAddr::V6(ip)) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        Some(ip) => ip,
+        None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+    }
+}
+
+fn health_response_ok(response: &str) -> bool {
+    let Some(status_line) = response.lines().next() else {
+        return false;
+    };
+    let mut parts = status_line.split_whitespace();
+    matches!(parts.next(), Some(version) if version.starts_with("HTTP/1."))
+        && parts.next() == Some("200")
+}
+
 /// Probe mode for the Docker HEALTHCHECK, which has no HTTP client in the
 /// runtime image. Exits non-zero unless `/healthz` answers 200.
 async fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
@@ -60,17 +79,19 @@ async fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(8080);
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::net::TcpStream::connect(("127.0.0.1", port)),
-    )
+    let bind = std::env::var("BIND_ADDRESS").ok();
+    let address = SocketAddr::new(healthcheck_ip(bind.as_deref()), port);
+    let response = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stream = tokio::net::TcpStream::connect(address).await?;
+        stream
+            .write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .await?;
+        let mut response = String::new();
+        stream.take(512).read_to_string(&mut response).await?;
+        Ok::<_, std::io::Error>(response)
+    })
     .await??;
-    stream
-        .write_all(b"GET /healthz HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
-        .await?;
-    let mut response = String::new();
-    stream.take(512).read_to_string(&mut response).await?;
-    if response.contains(" 200") {
+    if health_response_ok(&response) {
         Ok(())
     } else {
         Err("health check failed".into())
@@ -137,30 +158,37 @@ impl RateLimiter {
     fn allow(&self, ip: IpAddr, kind: Option<RateKind>, config: &config::Config) -> Option<u64> {
         let now = Instant::now();
         let mut data = self.0.lock().expect("rate limiter mutex poisoned");
-        if let Some(wait) = data
-            .global
-            .allow(now, Duration::from_secs(1), config.api_rate_limit)
-        {
-            return Some(wait);
-        }
         if now.duration_since(data.cleaned) >= Duration::from_secs(60) {
             data.entries
                 .retain(|(_, kind), window| now.duration_since(window.started) < kind.window());
             data.cleaned = now;
         }
-        let kind = kind?;
-        let limit = match kind {
-            RateKind::Auth => config.auth_rate_limit,
-            RateKind::Forgot => config.forgot_rate_limit,
-            RateKind::Reset => config.reset_rate_limit,
-        };
-        data.entries
-            .entry((ip, kind))
-            .or_insert(Window {
+        if let Some(kind) = kind {
+            let limit = match kind {
+                RateKind::Auth => config.auth_rate_limit,
+                RateKind::Forgot => config.forgot_rate_limit,
+                RateKind::Reset => config.reset_rate_limit,
+            };
+            let window = data.entries.entry((ip, kind)).or_insert(Window {
                 started: now,
                 count: 0,
-            })
-            .allow(now, kind.window(), limit)
+            });
+            if let Some(wait) = window.allow(now, kind.window(), limit) {
+                return Some(wait);
+            }
+        }
+        data.global
+            .allow(now, Duration::from_secs(1), config.api_rate_limit)
+    }
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
     }
 }
 
@@ -175,12 +203,14 @@ async fn limit_api(State(state): State<AppState>, request: Request, next: Next) 
     } else {
         None
     };
-    let peer_ip = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .expect("connection information missing")
-        .0
-        .ip();
+    let peer_ip = canonical_ip(
+        request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .expect("connection information missing")
+            .0
+            .ip(),
+    );
     let ip = if state.config.trusted_proxy_ip == Some(peer_ip) {
         request
             .headers()
@@ -190,6 +220,7 @@ async fn limit_api(State(state): State<AppState>, request: Request, next: Next) 
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.rsplit(',').next())
             .and_then(|value| value.trim().parse::<IpAddr>().ok())
+            .map(canonical_ip)
             .unwrap_or(peer_ip)
     } else {
         peer_ip
@@ -219,6 +250,43 @@ fn html_escape(value: &str) -> String {
     escaped
 }
 
+fn reset_deeplink_link(base_url: &str, token: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("base_url", base_url)
+        .append_pair("token", token)
+        .finish();
+    format!("kotatsu://reset-password?{query}")
+}
+
+fn render_reset_template(template: &str, js_link: &str, html_link: &str) -> String {
+    const JS_PLACEHOLDER: &str = "\"{{{deep_link}}}\"";
+    const HTML_PLACEHOLDER: &str = "{{deep_link}}";
+    let mut output = String::with_capacity(template.len() + js_link.len() + html_link.len());
+    let mut rest = template;
+    loop {
+        let js = rest.find(JS_PLACEHOLDER);
+        let html = rest.find(HTML_PLACEHOLDER);
+        match (js, html) {
+            (Some(js_pos), html_pos) if html_pos.is_none_or(|h| js_pos <= h) => {
+                output.push_str(&rest[..js_pos]);
+                output.push_str(js_link);
+                rest = &rest[js_pos + JS_PLACEHOLDER.len()..];
+            }
+            (_, Some(html_pos)) => {
+                output.push_str(&rest[..html_pos]);
+                output.push_str(html_link);
+                rest = &rest[html_pos + HTML_PLACEHOLDER.len()..];
+            }
+            (None, None) => {
+                output.push_str(rest);
+                break;
+            }
+            (Some(_), None) => unreachable!("guarded arm covers this case"),
+        }
+    }
+    output
+}
+
 async fn reset_deeplink(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
@@ -226,23 +294,40 @@ async fn reset_deeplink(
     let Some(token) = query.get("token").filter(|token| !token.trim().is_empty()) else {
         return (StatusCode::BAD_REQUEST, "Missing token").into_response();
     };
-    let link = format!(
-        "kotatsu://reset-password?base_url={}&token={token}",
-        state.config.base_url
-    );
+    let link = reset_deeplink_link(&state.config.base_url, token);
     let js_link = serde_json::to_string(&link)
         .expect("serializing a string cannot fail")
         .replace('<', "\\u003c")
         .replace('>', "\\u003e");
-    let html = include_str!("../templates/reset-password.hbs")
-        .replace("\"{{{deep_link}}}\"", &js_link)
-        .replace("{{deep_link}}", &html_escape(&link));
+    let html = render_reset_template(
+        include_str!("../templates/reset-password.hbs"),
+        &js_link,
+        &html_escape(&link),
+    );
     let mut response = Html(html).into_response();
     let headers = response.headers_mut();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     response
+}
+
+async fn log_request_id(request: Request, next: Next) -> Response {
+    let request_id = request
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("-")
+        .to_owned();
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let span = tracing::info_span!(
+        "request",
+        request_id = %request_id,
+        method = %method,
+        path = %path
+    );
+    next.run(request).instrument(span).await
 }
 
 async fn normalize_path(mut request: Request, next: Next) -> Response {
@@ -276,47 +361,81 @@ async fn normalize_path(mut request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
+const USAGE: &str = "usage: kotatsu-sync [--healthcheck | --help | migrate-db [--replace] <source-url> <target-url>]";
+
+enum Command {
+    Serve,
+    Healthcheck,
+    Help,
+    MigrateDb {
+        source: String,
+        target: String,
+        replace: bool,
+    },
+}
+
+fn parse_command(args: &[String]) -> std::io::Result<Command> {
+    let rest = args.get(1..).unwrap_or(&[]);
+    match rest {
+        [] => Ok(Command::Serve),
+        [flag] if flag == "--healthcheck" => Ok(Command::Healthcheck),
+        [flag] if flag == "--help" || flag == "-h" => Ok(Command::Help),
+        [command, tail @ ..] if command == "migrate-db" => {
+            let mut replace = false;
+            let mut positional = Vec::new();
+            for arg in tail {
+                match arg.as_str() {
+                    "--replace" => replace = true,
+                    "--help" | "-h" => return Ok(Command::Help),
+                    value if value.starts_with('-') => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("unknown option: {value}\n{USAGE}"),
+                        ));
+                    }
+                    value => positional.push(value.to_owned()),
+                }
+            }
+            if positional.len() != 2 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, USAGE));
+            }
+            Ok(Command::MigrateDb {
+                source: positional[0].clone(),
+                target: positional[1].clone(),
+                replace,
+            })
+        }
+        [other, ..] => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unknown command or option: {other}\n{USAGE}"),
+        )),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|arg| arg == "--healthcheck") {
-        return healthcheck().await;
+    let command = parse_command(&args)?;
+    match &command {
+        Command::Healthcheck => return healthcheck().await,
+        Command::Help => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Command::Serve | Command::MigrateDb { .. } => {}
     }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    if args.get(1).map(String::as_str) == Some("migrate-db") {
-        let mut replace = false;
-        let mut positional = Vec::new();
-        for arg in args.iter().skip(2) {
-            match arg.as_str() {
-                "--replace" => replace = true,
-                "--help" | "-h" => {
-                    println!(
-                        "usage: kotatsu-sync migrate-db [--replace] <source-url> <target-url>"
-                    );
-                    return Ok(());
-                }
-                value if value.starts_with('-') => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("unknown option: {value}"),
-                    )
-                    .into());
-                }
-                value => positional.push(value),
-            }
-        }
-        if positional.len() != 2 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "usage: kotatsu-sync migrate-db [--replace] <source-url> <target-url>",
-            )
-            .into());
-        }
-        db_migrate::run(positional[0], positional[1], replace).await?;
+    if let Command::MigrateDb {
+        source,
+        target,
+        replace,
+    } = command
+    {
+        db_migrate::run(&source, &target, replace).await?;
         return Ok(());
     }
     let config = config::Config::from_env()?;
@@ -353,6 +472,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .fallback_service(routes)
         .layer(middleware::from_fn(normalize_path))
         .layer(CompressionLayer::new())
+        .layer(middleware::from_fn(log_request_id))
         .layer(PropagateRequestIdLayer::new(request_id.clone()))
         .layer(SetRequestIdLayer::new(request_id, MakeRequestUuid));
     let listener = tokio::net::TcpListener::bind(address).await?;
@@ -374,4 +494,139 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> config::Config {
+        config::Config {
+            port: 8080,
+            bind_address: "127.0.0.1".parse().expect("loopback"),
+            trusted_proxy_ip: None,
+            jwt_secret: "test-secret-that-is-long-enough-for-tests".into(),
+            base_url: "http://127.0.0.1:8080".into(),
+            allow_new_register: true,
+            api_rate_limit: 10,
+            auth_rate_limit: 1,
+            forgot_rate_limit: 1,
+            reset_rate_limit: 1,
+            password_concurrency: 2,
+            mail: config::MailConfig::Console,
+        }
+    }
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn healthcheck_parses_status_and_bind_address() {
+        assert!(health_response_ok("HTTP/1.1 200 OK\r\n\r\nok"));
+        assert!(health_response_ok("HTTP/1.0 200 OK\r\n\r\n"));
+        assert!(!health_response_ok(
+            "HTTP/1.1 503 Service Unavailable\r\n\r\n"
+        ));
+        assert!(!health_response_ok("garbage 200 OK\r\n\r\n"));
+        assert_eq!(
+            healthcheck_ip(Some("0.0.0.0")),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(healthcheck_ip(Some("::")), IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert_eq!(
+            healthcheck_ip(Some("10.0.0.5")),
+            "10.0.0.5".parse::<IpAddr>().expect("address")
+        );
+        assert_eq!(healthcheck_ip(None), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn reset_template_substitutes_once_and_encodes_token() {
+        let template = "<script>window.location.href = \"{{{deep_link}}}\";</script><a href=\"{{deep_link}}\">click</a>";
+        let js = "\"\\\"{{deep_link}}\\\" <script>\"";
+        let html = "&lt;{{deep_link}}&gt;";
+        let rendered = render_reset_template(template, js, html);
+        assert_eq!(
+            rendered,
+            format!("<script>window.location.href = {js};</script><a href=\"{html}\">click</a>")
+        );
+
+        let link = reset_deeplink_link("https://sync.example.org", "a&b={{deep_link}}");
+        assert!(link.starts_with(
+            "kotatsu://reset-password?base_url=https%3A%2F%2Fsync.example.org&token="
+        ));
+        assert_eq!(link.matches('&').count(), 1);
+        assert!(link.contains("%7B%7Bdeep_link%7D%7D"));
+    }
+
+    #[test]
+    fn rejected_per_ip_requests_do_not_consume_global_budget() {
+        let limiter = RateLimiter::new();
+        let config = test_config();
+        let ip: IpAddr = "10.0.0.1".parse().expect("ip");
+        assert!(limiter.allow(ip, Some(RateKind::Auth), &config).is_none());
+        assert!(limiter.allow(ip, Some(RateKind::Auth), &config).is_some());
+        assert_eq!(limiter.0.lock().expect("limiter").global.count, 1);
+        assert!(
+            limiter
+                .allow(
+                    "10.0.0.2".parse().expect("other ip"),
+                    Some(RateKind::Auth),
+                    &config
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn canonicalizes_ipv4_mapped_addresses() {
+        let mapped: IpAddr = "::ffff:10.0.0.1".parse().expect("mapped");
+        assert_eq!(
+            canonical_ip(mapped),
+            "10.0.0.1".parse::<IpAddr>().expect("v4")
+        );
+        assert_eq!(
+            canonical_ip("::1".parse().expect("v6")),
+            "::1".parse::<IpAddr>().expect("v6")
+        );
+    }
+
+    #[test]
+    fn parses_only_known_cli_commands() {
+        assert!(matches!(
+            parse_command(&args(&["kotatsu-sync"])).expect("serve"),
+            Command::Serve
+        ));
+        assert!(matches!(
+            parse_command(&args(&["kotatsu-sync", "--healthcheck"])).expect("healthcheck"),
+            Command::Healthcheck
+        ));
+        assert!(matches!(
+            parse_command(&args(&["kotatsu-sync", "--help"])).expect("help"),
+            Command::Help
+        ));
+        assert!(parse_command(&args(&["kotatsu-sync", "migrate_db"])).is_err());
+        assert!(
+            parse_command(&args(&[
+                "kotatsu-sync",
+                "migrate-db",
+                "a",
+                "b",
+                "--healthcheck"
+            ]))
+            .is_err()
+        );
+        assert!(matches!(
+            parse_command(&args(&[
+                "kotatsu-sync",
+                "migrate-db",
+                "--replace",
+                "source",
+                "target"
+            ]))
+            .expect("migrate"),
+            Command::MigrateDb { replace: true, .. }
+        ));
+    }
 }

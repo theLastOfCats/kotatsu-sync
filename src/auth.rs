@@ -304,9 +304,10 @@ async fn login(State(state): State<AppState>, Json(request): Json<LoginRequest>)
     let Some((id, stored, version)) = user else {
         // Pay the same Argon2 cost as a failed password check so the
         // response time does not reveal that the account does not exist.
-        // A busy password service is reported as a wrong password here;
-        // the timing leak under overload is the lesser evil.
-        let _ = verify_password(&state, request.password, state.dummy_password_hash.clone()).await;
+        // Propagate PasswordBusy as well, otherwise a saturated password
+        // service would answer 503 for existing accounts and 400 for
+        // missing ones, revealing account existence under load.
+        verify_password(&state, request.password, state.dummy_password_hash.clone()).await?;
         return Ok((StatusCode::BAD_REQUEST, WRONG_PASSWORD).into_response());
     };
     if !newly_created && !verify_password(&state, request.password, stored).await? {
@@ -399,7 +400,7 @@ async fn forgot_password(
     let now = now();
     let result = crate::db::query(
         &state.dialect,
-        "UPDATE users SET reset_hash = ?, reset_expires_at = ? WHERE email = ? AND (reset_hash IS NULL OR reset_expires_at IS NULL OR reset_expires_at <= ?)",
+        "UPDATE users SET reset_hash = ?, reset_expires_at = ? WHERE email = ? AND (reset_hash IS NULL OR reset_expires_at IS NULL OR reset_expires_at < ?)",
     )
         .bind(&digest).bind(now + 900).bind(&email).bind(now).execute(&state.pool).await
         .map_err(|e| failure("creating password reset", e))?;
@@ -558,6 +559,26 @@ mod tests {
         assert_eq!(
             login_status(&state, "USER@EXAMPLE.COM", "wrong").await,
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn overloaded_password_service_hides_existing_account() {
+        let mut state = test_state(false).await;
+        sqlx::query("INSERT INTO users (email, password_hash) VALUES (?, ?)")
+            .bind("user@example.com")
+            .bind("not-a-valid-hash")
+            .execute(&state.pool)
+            .await
+            .expect("insert existing user");
+        state.hash_slots = Arc::new(tokio::sync::Semaphore::new(0));
+        assert_eq!(
+            login_status(&state, "user@example.com", "pw").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            login_status(&state, "missing@example.com", "pw").await,
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 

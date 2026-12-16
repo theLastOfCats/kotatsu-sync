@@ -90,12 +90,13 @@ impl Config {
                 if !matches!(url.scheme(), "http" | "https")
                     || url.host().is_none()
                     || !url.username().is_empty()
+                    || url.password().is_some()
                     || url.query().is_some()
                     || url.fragment().is_some()
                 {
                     return Err(invalid("invalid BASE_URL"));
                 }
-                value.trim_end_matches('/').to_owned()
+                url.as_str().trim_end_matches('/').to_owned()
             }
             Err(env::VarError::NotPresent) => format!("http://127.0.0.1:{port}"),
             Err(_) => return Err(invalid("invalid BASE_URL")),
@@ -206,6 +207,14 @@ mod tests {
         let config =
             build(Some(&long_secret), Some("https://sync.example.org///")).expect("valid env");
         assert_eq!(config.base_url, "https://sync.example.org");
+
+        let config = build(Some(&long_secret), Some(" https://sync.example.org "))
+            .expect("whitespace around BASE_URL");
+        assert_eq!(config.base_url, "https://sync.example.org");
+        assert!(
+            build(Some(&long_secret), Some("https://:pass@example.org")).is_err(),
+            "password in BASE_URL must fail"
+        );
 
         let config = build(Some(&long_secret), None).expect("valid env without BASE_URL");
         assert_eq!(config.base_url, "http://127.0.0.1:8080");
