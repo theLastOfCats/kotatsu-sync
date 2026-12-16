@@ -4,12 +4,16 @@ mod db;
 mod sync;
 
 use axum::{
+    Router,
     extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State},
-    http::{header::RETRY_AFTER, uri::PathAndQuery, Method, StatusCode, Uri},
+    http::{
+        HeaderValue, Method, StatusCode, Uri,
+        header::{CACHE_CONTROL, REFERRER_POLICY, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS},
+        uri::PathAndQuery,
+    },
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::get,
-    Router,
 };
 use sqlx::AnyPool;
 use std::{
@@ -18,8 +22,14 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
-use tower_http::compression::CompressionLayer;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::Semaphore,
+};
+use tower_http::{
+    compression::CompressionLayer,
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -29,6 +39,41 @@ pub struct AppState {
     limiter: RateLimiter,
     mailer: auth::Mailer,
     hash_slots: Arc<Semaphore>,
+    dummy_password_hash: String,
+}
+
+async fn healthz(State(state): State<AppState>) -> Response {
+    match sqlx::query("SELECT 1").execute(&state.pool).await {
+        Ok(_) => (StatusCode::OK, "ok").into_response(),
+        Err(error) => {
+            tracing::error!("health check failed: {error}");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+/// Probe mode for the Docker HEALTHCHECK, which has no HTTP client in the
+/// runtime image. Exits non-zero unless `/healthz` answers 200.
+async fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8080);
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await??;
+    stream
+        .write_all(b"GET /healthz HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        .await?;
+    let mut response = String::new();
+    stream.take(512).read_to_string(&mut response).await?;
+    if response.contains(" 200") {
+        Ok(())
+    } else {
+        Err("health check failed".into())
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -80,7 +125,10 @@ impl RateLimiter {
     fn new() -> Self {
         Self(Arc::new(Mutex::new(RateData {
             entries: HashMap::new(),
-            global: Window { started: Instant::now(), count: 0 },
+            global: Window {
+                started: Instant::now(),
+                count: 0,
+            },
             cleaned: Instant::now(),
         })))
     }
@@ -88,11 +136,15 @@ impl RateLimiter {
     fn allow(&self, ip: IpAddr, kind: Option<RateKind>, config: &config::Config) -> Option<u64> {
         let now = Instant::now();
         let mut data = self.0.lock().expect("rate limiter mutex poisoned");
-        if let Some(wait) = data.global.allow(now, Duration::from_secs(1), config.api_rate_limit) {
+        if let Some(wait) = data
+            .global
+            .allow(now, Duration::from_secs(1), config.api_rate_limit)
+        {
             return Some(wait);
         }
         if now.duration_since(data.cleaned) >= Duration::from_secs(60) {
-            data.entries.retain(|(_, kind), window| now.duration_since(window.started) < kind.window());
+            data.entries
+                .retain(|(_, kind), window| now.duration_since(window.started) < kind.window());
             data.cleaned = now;
         }
         let kind = kind?;
@@ -103,7 +155,10 @@ impl RateLimiter {
         };
         data.entries
             .entry((ip, kind))
-            .or_insert(Window { started: now, count: 0 })
+            .or_insert(Window {
+                started: now,
+                count: 0,
+            })
             .allow(now, kind.window(), limit)
     }
 }
@@ -119,10 +174,18 @@ async fn limit_api(State(state): State<AppState>, request: Request, next: Next) 
     } else {
         None
     };
-    let peer_ip = request.extensions().get::<ConnectInfo<SocketAddr>>()
-        .expect("connection information missing").0.ip();
+    let peer_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .expect("connection information missing")
+        .0
+        .ip();
     let ip = if state.config.trusted_proxy_ip == Some(peer_ip) {
-        request.headers().get_all("x-forwarded-for").iter().last()
+        request
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.rsplit(',').next())
             .and_then(|value| value.trim().parse::<IpAddr>().ok())
@@ -131,7 +194,11 @@ async fn limit_api(State(state): State<AppState>, request: Request, next: Next) 
         peer_ip
     };
     if let Some(wait) = state.limiter.allow(ip, kind, &state.config) {
-        return (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, wait.to_string())]).into_response();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, wait.to_string())],
+        )
+            .into_response();
     }
     next.run(request).await
 }
@@ -169,7 +236,12 @@ async fn reset_deeplink(
     let html = include_str!("../templates/reset-password.hbs")
         .replace("\"{{{deep_link}}}\"", &js_link)
         .replace("{{deep_link}}", &html_escape(&link));
-    Html(html).into_response()
+    let mut response = Html(html).into_response();
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
 }
 
 async fn normalize_path(mut request: Request, next: Next) -> Response {
@@ -205,6 +277,14 @@ async fn normalize_path(mut request: Request, next: Next) -> Response {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().any(|arg| arg == "--healthcheck") {
+        return healthcheck().await;
+    }
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
     let config = config::Config::from_env()?;
     let mailer = auth::Mailer::new(&config.mail)?;
     let address = SocketAddr::new(config.bind_address, config.port);
@@ -212,6 +292,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     db::migrate(&pool, &dialect).await?;
     sync::migrate(&pool, &dialect).await?;
     let hash_slots = Arc::new(Semaphore::new(config.password_concurrency));
+    let dummy_password_hash = auth::dummy_password_hash();
     let state = AppState {
         pool,
         dialect,
@@ -219,6 +300,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         limiter: RateLimiter::new(),
         mailer,
         hash_slots,
+        dummy_password_hash,
     };
     let api = Router::new()
         .merge(auth::routes())
@@ -226,16 +308,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route_layer(middleware::from_fn_with_state(state.clone(), limit_api));
     let routes = Router::new()
         .route("/", get(|| async { "Alive" }))
+        .route("/healthz", get(healthz))
         .route("/deeplink/reset-password", get(reset_deeplink))
         .merge(api)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state);
     // A fallback service is used so URI normalization runs before the inner router matches.
+    let request_id = axum::http::HeaderName::from_static("x-request-id");
     let app = Router::new()
         .fallback_service(routes)
         .layer(middleware::from_fn(normalize_path))
-        .layer(CompressionLayer::new());
+        .layer(CompressionLayer::new())
+        .layer(PropagateRequestIdLayer::new(request_id.clone()))
+        .layer(SetRequestIdLayer::new(request_id, MakeRequestUuid));
     let listener = tokio::net::TcpListener::bind(address).await?;
+    tracing::info!("listening on {address}");
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     axum::serve(

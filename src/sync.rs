@@ -6,14 +6,14 @@ mod store;
 use std::collections::HashMap;
 
 use axum::{
-    extract::{rejection::JsonRejection, Path, Query, State},
+    Json, Router,
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
-    Json, Router,
 };
 
-use crate::{auth, AppState};
+use crate::{AppState, auth};
 use model::{FavouritesPackage, HistoryPackage};
 
 pub use store::migrate;
@@ -33,7 +33,7 @@ fn storage_error(error: store::Error) -> StatusCode {
     match error {
         store::Error::Invalid => StatusCode::BAD_REQUEST,
         store::Error::Database(error) => {
-            eprintln!("sync database error: {error}");
+            tracing::error!("sync database error: {error}");
             StatusCode::INTERNAL_SERVER_ERROR
         }
     }

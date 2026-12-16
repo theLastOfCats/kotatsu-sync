@@ -66,10 +66,30 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: printf '%s=%s\n' "$ARCH" "$DIGEST" >> "$GITHUB_OUTPUT"
 
+  verify:
+    name: Verify (fmt, clippy, test)
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    container: rust:1.100.0-trixie
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --locked
+
   publish:
     name: Publish multi-platform image
     if: github.event_name == 'push'
-    needs: build
+    needs: [build, verify]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

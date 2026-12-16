@@ -1,33 +1,34 @@
-use crate::{config::MailConfig, html_escape, AppState};
+use crate::{AppState, config::MailConfig, html_escape};
 use argon2::{
-    password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
     Algorithm as Argon2Algorithm, Argon2, Params, Version,
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use axum::{
-    extract::State,
-    http::{header::{AUTHORIZATION, RETRY_AFTER}, HeaderMap, StatusCode},
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::{
+        HeaderMap, StatusCode,
+        header::{AUTHORIZATION, RETRY_AFTER},
+    },
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use lettre::{
+    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
     message::{Mailbox, MultiPart},
     transport::smtp::{
         authentication::Credentials,
         client::{Tls, TlsParameters},
     },
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
 };
-use rand::{rngs::SysRng, TryRng};
+use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::{any::AnyRow, Row};
-use std::{
-    time::{SystemTime, UNIX_EPOCH},
-};
+use sqlx::{Row, any::AnyRow};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const ISSUER: &str = "http://0.0.0.0:8080/";
 const AUDIENCE: &str = "http://0.0.0.0:8080/resource";
@@ -51,7 +52,12 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
             Self::Status(status) => status.into_response(),
-            Self::PasswordBusy => (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")], "Password service is busy").into_response(),
+            Self::PasswordBusy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(RETRY_AFTER, "1")],
+                "Password service is busy",
+            )
+                .into_response(),
         }
     }
 }
@@ -61,7 +67,7 @@ pub enum Mailer {
     Console,
     Smtp {
         from: Mailbox,
-        transport: AsyncSmtpTransport<Tokio1Executor>,
+        transport: Box<AsyncSmtpTransport<Tokio1Executor>>,
     },
 }
 
@@ -91,7 +97,7 @@ impl Mailer {
                 }
                 Ok(Self::Smtp {
                     from: config.from.parse()?,
-                    transport: builder.build(),
+                    transport: Box::new(builder.build()),
                 })
             }
         }
@@ -101,12 +107,14 @@ impl Mailer {
         let text = format!("You can reset your password at {link}");
         match self {
             Self::Console => {
-                println!("Password reset email to {to}: {text}");
+                tracing::info!("Password reset email to {to}: {text}");
                 Ok(())
             }
             Self::Smtp { from, transport } => {
                 let escaped = html_escape(link);
-                let html = format!("<!DOCTYPE html><html><body><p>We received a request to reset your password.</p><p>You can reset your password at <a href=\"{escaped}\">{escaped}</a></p><p>If you didn't make this request, please ignore this email.</p></body></html>");
+                let html = format!(
+                    "<!DOCTYPE html><html><body><p>We received a request to reset your password.</p><p>You can reset your password at <a href=\"{escaped}\">{escaped}</a></p><p>If you didn't make this request, please ignore this email.</p></body></html>"
+                );
                 let to = to.parse::<Mailbox>().map_err(|e| e.to_string())?;
                 let message = Message::builder()
                     .from(from.clone())
@@ -155,8 +163,28 @@ fn now() -> i64 {
 }
 
 fn failure(context: &str, error: impl std::fmt::Display) -> StatusCode {
-    eprintln!("{context}: {error}");
+    tracing::error!("{context}: {error}");
     StatusCode::INTERNAL_SERVER_ERROR
+}
+
+pub(crate) fn normalize_email(email: &str) -> String {
+    email.trim().to_lowercase()
+}
+
+fn argon2_hash(password: &str) -> Result<String, String> {
+    let params = Params::new(65536, 3, 4, Some(32)).map_err(|e| e.to_string())?;
+    Argon2::new(Argon2Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password(password.as_bytes())
+        .map(|hash| hash.to_string())
+        .map_err(|e| e.to_string())
+}
+
+/// Well-formed hash of a non-credential, computed once at startup so a
+/// login for a missing account can pay the same Argon2 cost as a real
+/// password check instead of leaking account existence through timing.
+pub fn dummy_password_hash() -> String {
+    argon2_hash("kotatsu-sync timing dummy; not a credential")
+        .expect("hashing the timing dummy cannot fail")
 }
 
 fn decode_user(row: AnyRow) -> Result<(i64, String, i64), sqlx::Error> {
@@ -180,14 +208,14 @@ async fn find_user(
 }
 
 async fn hash_password(state: &AppState, password: String) -> Result<String, ApiError> {
-    let permit = state.hash_slots.clone().try_acquire_owned().map_err(|_| ApiError::PasswordBusy)?;
+    let permit = state
+        .hash_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::PasswordBusy)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let params = Params::new(65536, 3, 4, Some(32)).map_err(|e| e.to_string())?;
-        Argon2::new(Argon2Algorithm::Argon2id, Version::V0x13, params)
-            .hash_password(password.as_bytes())
-            .map(|hash| hash.to_string())
-            .map_err(|e| e.to_string())
+        argon2_hash(&password)
     })
     .await
     .map_err(|e| ApiError::from(failure("password hash task", e)))?
@@ -199,7 +227,11 @@ async fn verify_password(
     password: String,
     stored: String,
 ) -> Result<bool, ApiError> {
-    let permit = state.hash_slots.clone().try_acquire_owned().map_err(|_| ApiError::PasswordBusy)?;
+    let permit = state
+        .hash_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::PasswordBusy)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         PasswordHash::new(&stored).ok().is_some_and(|hash| {
@@ -216,29 +248,27 @@ fn password_valid(password: &str) -> bool {
     (2..=24).contains(&password.encode_utf16().count())
 }
 
-async fn login(
-    State(state): State<AppState>,
-    Json(request): Json<LoginRequest>,
-) -> ApiResult {
+async fn login(State(state): State<AppState>, Json(request): Json<LoginRequest>) -> ApiResult {
     if !password_valid(&request.password) {
         return Ok((StatusCode::BAD_REQUEST, "400: java.lang.IllegalArgumentException: Password should be from 2 to 24 characters long").into_response());
     }
-    let email_length = request.email.encode_utf16().count();
-    if !(5..=320).contains(&email_length) || !request.email.contains('@') {
+    let email = normalize_email(&request.email);
+    let email_length = email.encode_utf16().count();
+    if !(5..=320).contains(&email_length) || !email.contains('@') {
         return Ok((
             StatusCode::BAD_REQUEST,
             "400: java.lang.IllegalArgumentException: Invalid email address",
         )
             .into_response());
     }
-    let mut user = find_user(&state, &request.email)
+    let mut user = find_user(&state, &email)
         .await
         .map_err(|e| failure("finding user", e))?;
     let mut newly_created = false;
     if user.is_none() && state.config.allow_new_register {
         let hash = hash_password(&state, request.password.clone()).await?;
         match sqlx::query("INSERT INTO users (email, password_hash) VALUES (?, ?)")
-            .bind(&request.email)
+            .bind(&email)
             .bind(&hash)
             .execute(&state.pool)
             .await
@@ -248,7 +278,7 @@ async fn login(
                 if let Some(id) = result.last_insert_id() {
                     user = Some((id, hash, 0));
                 } else {
-                    user = find_user(&state, &request.email)
+                    user = find_user(&state, &email)
                         .await
                         .map_err(|e| failure("finding created user", e))?;
                 }
@@ -258,7 +288,7 @@ async fn login(
                     .as_database_error()
                     .is_some_and(|e| e.is_unique_violation()) =>
             {
-                user = find_user(&state, &request.email)
+                user = find_user(&state, &email)
                     .await
                     .map_err(|e| failure("finding concurrently created user", e))?;
             }
@@ -266,6 +296,11 @@ async fn login(
         }
     }
     let Some((id, stored, version)) = user else {
+        // Pay the same Argon2 cost as a failed password check so the
+        // response time does not reveal that the account does not exist.
+        // A busy password service is reported as a wrong password here;
+        // the timing leak under overload is the lesser evil.
+        let _ = verify_password(&state, request.password, state.dummy_password_hash.clone()).await;
         return Ok((StatusCode::BAD_REQUEST, WRONG_PASSWORD).into_response());
     };
     if !newly_created && !verify_password(&state, request.password, stored).await? {
@@ -351,27 +386,37 @@ async fn forgot_password(
         .map_err(|e| failure("generating password reset token", e))?;
     let token = URL_SAFE_NO_PAD.encode(bytes);
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
+    let email = normalize_email(&request.email);
     let now = now();
     let result = sqlx::query("UPDATE users SET reset_hash = ?, reset_expires_at = ? WHERE email = ? AND (reset_hash IS NULL OR reset_expires_at IS NULL OR reset_expires_at <= ?)")
-        .bind(&digest).bind(now + 900).bind(&request.email).bind(now).execute(&state.pool).await
+        .bind(&digest).bind(now + 900).bind(&email).bind(now).execute(&state.pool).await
         .map_err(|e| failure("creating password reset", e))?;
     if result.rows_affected() == 1 {
         let link = format!(
             "{}/deeplink/reset-password?token={token}",
             state.config.base_url.trim_end_matches('/')
         );
-        if let Err(error) = state.mailer.send_reset(&request.email, &link).await {
-            eprintln!("sending password reset email: {error}");
-            if let Err(error) = sqlx::query(
-                "UPDATE users SET reset_hash = NULL, reset_expires_at = NULL WHERE reset_hash = ?",
-            )
-            .bind(&digest)
-            .execute(&state.pool)
-            .await
-            {
-                eprintln!("clearing undelivered reset token: {error}");
+        // Send in the background so response timing does not reveal
+        // whether the account exists (a missing account skips this).
+        // Cleanup of an undelivered token is best-effort in the task;
+        // an interrupted send leaves the token to expire within 15
+        // minutes instead of holding the response hostage to SMTP.
+        let mailer = state.mailer.clone();
+        let pool = state.pool.clone();
+        tokio::spawn(async move {
+            if let Err(error) = mailer.send_reset(&email, &link).await {
+                tracing::error!("sending password reset email: {error}");
+                if let Err(error) = sqlx::query(
+                    "UPDATE users SET reset_hash = NULL, reset_expires_at = NULL WHERE reset_hash = ?",
+                )
+                .bind(&digest)
+                .execute(&pool)
+                .await
+                {
+                    tracing::error!("clearing undelivered reset token: {error}");
+                }
             }
-        }
+        });
     }
     Ok((StatusCode::OK, "A password reset email was sent").into_response())
 }
@@ -408,9 +453,187 @@ async fn reset_password(
 }
 
 pub fn routes() -> Router<AppState> {
+    // Auth payloads are tiny (bounded email and password lengths); the
+    // generous global limit exists for full sync packages on other routes.
     Router::new()
         .route("/auth", post(login))
         .route("/me", get(me))
         .route("/forgot-password", post(forgot_password))
         .route("/reset-password", post(reset_password))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, MailConfig};
+    use std::sync::Arc;
+
+    async fn test_state(allow_new_register: bool) -> AppState {
+        let (pool, dialect) = crate::db::connect_sqlite(":memory:")
+            .await
+            .expect("memory pool");
+        crate::db::migrate(&pool, &dialect)
+            .await
+            .expect("users schema");
+        crate::sync::migrate(&pool, &dialect)
+            .await
+            .expect("sync schema");
+        AppState {
+            pool,
+            dialect,
+            config: Arc::new(Config {
+                port: 8080,
+                bind_address: "127.0.0.1".parse().expect("loopback"),
+                trusted_proxy_ip: None,
+                jwt_secret: "test-secret-that-is-long-enough-for-tests".into(),
+                base_url: "http://127.0.0.1:8080".into(),
+                allow_new_register,
+                api_rate_limit: 100_000,
+                auth_rate_limit: 100_000,
+                forgot_rate_limit: 100_000,
+                reset_rate_limit: 100_000,
+                password_concurrency: 2,
+                mail: MailConfig::Console,
+            }),
+            limiter: crate::RateLimiter::new(),
+            mailer: Mailer::Console,
+            hash_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            dummy_password_hash: dummy_password_hash(),
+        }
+    }
+
+    fn result_status(result: ApiResult) -> StatusCode {
+        match result {
+            Ok(response) => response.status(),
+            Err(ApiError::Status(status)) => status,
+            Err(ApiError::PasswordBusy) => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    async fn login_status(state: &AppState, email: &str, password: &str) -> StatusCode {
+        result_status(
+            login(
+                State(state.clone()),
+                Json(LoginRequest {
+                    email: email.into(),
+                    password: password.into(),
+                }),
+            )
+            .await,
+        )
+    }
+
+    #[tokio::test]
+    async fn register_then_login_with_different_case_and_whitespace() {
+        let state = test_state(true).await;
+        assert_eq!(
+            login_status(&state, "  User@Example.COM ", "pw").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            login_status(&state, "user@example.com", "pw").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            login_status(&state, "USER@EXAMPLE.COM", "wrong").await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_user_with_register_closed_is_wrong_password() {
+        let state = test_state(false).await;
+        assert_eq!(
+            login_status(&state, "nobody@example.com", "pw").await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_password_flow_consumes_token_and_changes_password() {
+        let state = test_state(true).await;
+        assert_eq!(
+            login_status(&state, "user@example.com", "oldpw").await,
+            StatusCode::OK
+        );
+        let digest = hex::encode(Sha256::digest(b"test-reset-token"));
+        sqlx::query("UPDATE users SET reset_hash = ?, reset_expires_at = ? WHERE email = ?")
+            .bind(&digest)
+            .bind(now() + 600)
+            .bind("user@example.com")
+            .execute(&state.pool)
+            .await
+            .expect("seed reset token");
+        let reset = |token: &str, password: &str| {
+            let state = state.clone();
+            let token = token.to_owned();
+            let password = password.to_owned();
+            async move {
+                result_status(
+                    reset_password(
+                        State(state),
+                        Json(ResetRequest {
+                            reset_token: token,
+                            password,
+                        }),
+                    )
+                    .await,
+                )
+            }
+        };
+        assert_eq!(reset("test-reset-token", "newpw").await, StatusCode::OK);
+        assert_eq!(
+            reset("test-reset-token", "third").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            login_status(&state, "user@example.com", "oldpw").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            login_status(&state, "user@example.com", "newpw").await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn forgot_password_stores_token_and_answers_immediately() {
+        let state = test_state(true).await;
+        assert_eq!(
+            login_status(&state, "user@example.com", "pw").await,
+            StatusCode::OK
+        );
+        // The token is stored synchronously; only the send is spawned,
+        // so the handler answers without waiting for the mailer and
+        // tells existing and missing accounts the same thing.
+        let status = result_status(
+            forgot_password(
+                State(state.clone()),
+                Json(ForgotRequest {
+                    email: "USER@example.com".into(),
+                }),
+            )
+            .await,
+        );
+        assert_eq!(status, StatusCode::OK);
+        let row = sqlx::query("SELECT reset_hash FROM users WHERE email = ?")
+            .bind("user@example.com")
+            .fetch_one(&state.pool)
+            .await
+            .expect("user row");
+        let reset_hash: Option<String> = row.try_get("reset_hash").expect("reset hash");
+        assert!(reset_hash.is_some(), "reset token must be stored");
+
+        let missing_status = result_status(
+            forgot_password(
+                State(state.clone()),
+                Json(ForgotRequest {
+                    email: "nobody@example.com".into(),
+                }),
+            )
+            .await,
+        );
+        assert_eq!(missing_status, StatusCode::OK);
+    }
 }
