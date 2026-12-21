@@ -412,13 +412,22 @@ async fn forgot_password(
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
     let email = normalize_email(&request.email);
     let now = now();
-    let result = crate::db::query(
-        &state.dialect,
-        "UPDATE users SET reset_hash = ?, reset_expires_at = ? WHERE email = ? AND (reset_hash IS NULL OR reset_expires_at IS NULL OR reset_expires_at <= ?)",
-    )
-        .bind(&digest).bind(now + 900).bind(&email).bind(now).execute(&state.pool).await
-        .map_err(|e| failure("creating password reset", e))?;
-    if result.rows_affected() == 1 {
+    // Control characters can never match a registered account (login
+    // rejects them), and some (NUL on PostgreSQL) would fail the query
+    // outright. Skip the update for such addresses; the unconditional
+    // 200 below must not depend on address validity.
+    let updated = if email.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        0
+    } else {
+        crate::db::query(
+            &state.dialect,
+            "UPDATE users SET reset_hash = ?, reset_expires_at = ? WHERE email = ? AND (reset_hash IS NULL OR reset_expires_at IS NULL OR reset_expires_at <= ?)",
+        )
+            .bind(&digest).bind(now + 900).bind(&email).bind(now).execute(&state.pool).await
+            .map_err(|e| failure("creating password reset", e))?
+            .rows_affected()
+    };
+    if updated == 1 {
         let link = format!(
             "{}/deeplink/reset-password?token={token}",
             state.config.base_url.trim_end_matches('/')
@@ -707,5 +716,18 @@ mod tests {
             .await,
         );
         assert_eq!(missing_status, StatusCode::OK);
+
+        // Control characters skip the update silently; the answer stays
+        // the same unconditional 200 (no validity oracle).
+        let control_status = result_status(
+            forgot_password(
+                State(state.clone()),
+                Ok(Json(ForgotRequest {
+                    email: "a\u{0}@example.com".into(),
+                })),
+            )
+            .await,
+        );
+        assert_eq!(control_status, StatusCode::OK);
     }
 }
