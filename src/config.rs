@@ -62,10 +62,14 @@ impl Config {
     }
 
     fn from_getter(get: &dyn Fn(&str) -> Result<String, env::VarError>) -> Result<Self, io::Error> {
-        let port = get("PORT")
-            .unwrap_or_else(|_| "8080".into())
-            .parse()
-            .map_err(|_| invalid("invalid PORT"))?;
+        let port: u16 = match get("PORT") {
+            Ok(value) => value.parse().map_err(|_| invalid("invalid PORT"))?,
+            Err(env::VarError::NotPresent) => 8080,
+            Err(_) => return Err(invalid("invalid PORT")),
+        };
+        if port == 0 {
+            return Err(invalid("PORT must not be 0"));
+        }
         let bind_address = match get("BIND_ADDRESS") {
             Ok(value) => value.parse().map_err(|_| invalid("invalid BIND_ADDRESS"))?,
             Err(env::VarError::NotPresent) => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -102,8 +106,9 @@ impl Config {
             Err(_) => return Err(invalid("invalid BASE_URL")),
         };
         let allow_new_register = match get("ALLOW_NEW_REGISTER").as_deref() {
-            Ok("true") | Err(_) => true,
+            Ok("true") => true,
             Ok("false") => false,
+            Err(env::VarError::NotPresent) => true,
             _ => return Err(invalid("ALLOW_NEW_REGISTER must be true or false")),
         };
         let api_rate_limit = positive(get, "RATE_LIMIT_API_PER_SECOND", 200)?;
@@ -114,10 +119,12 @@ impl Config {
         if password_concurrency > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(invalid("RATE_LIMIT_PASSWORD_CONCURRENCY is too large"));
         }
-        let mail = match get("MAIL_PROVIDER")
-            .unwrap_or_else(|_| "console".into())
-            .as_str()
-        {
+        let mail_provider = match get("MAIL_PROVIDER") {
+            Ok(value) => value,
+            Err(env::VarError::NotPresent) => "console".to_owned(),
+            Err(_) => return Err(invalid("invalid MAIL_PROVIDER")),
+        };
+        let mail = match mail_provider.as_str() {
             "console" => MailConfig::Console,
             "smtp" => {
                 let host = get("SMTP_HOST").map_err(|_| invalid("SMTP_HOST is required"))?;
@@ -125,15 +132,24 @@ impl Config {
                 if host.is_empty() || from.is_empty() {
                     return Err(invalid("SMTP_HOST and SMTP_FROM must not be empty"));
                 }
-                let port = get("SMTP_PORT")
-                    .unwrap_or_else(|_| "25".into())
-                    .parse()
-                    .map_err(|_| invalid("invalid SMTP_PORT"))?;
+                let port: u16 = match get("SMTP_PORT") {
+                    Ok(value) => value.parse().map_err(|_| invalid("invalid SMTP_PORT"))?,
+                    Err(env::VarError::NotPresent) => 25,
+                    Err(_) => return Err(invalid("invalid SMTP_PORT")),
+                };
+                if port == 0 {
+                    return Err(invalid("SMTP_PORT must not be 0"));
+                }
+                let credential = |name: &str| match get(name) {
+                    Ok(value) => Ok(value),
+                    Err(env::VarError::NotPresent) => Ok(String::new()),
+                    Err(_) => Err(invalid("invalid SMTP credentials encoding")),
+                };
                 MailConfig::Smtp(SmtpConfig {
                     host,
                     port,
-                    username: get("SMTP_USERNAME").unwrap_or_default(),
-                    password: get("SMTP_PASSWORD").unwrap_or_default(),
+                    username: credential("SMTP_USERNAME")?,
+                    password: credential("SMTP_PASSWORD")?,
                     from,
                 })
             }

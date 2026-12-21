@@ -156,10 +156,12 @@ struct Claims {
 }
 
 fn now() -> i64 {
+    // A clock set before the epoch (dead RTC) yields 0 instead of
+    // panicking inside every auth handler.
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("system time before Unix epoch")
-        .as_secs() as i64
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn failure(context: &str, error: impl std::fmt::Display) -> StatusCode {
@@ -235,16 +237,28 @@ async fn verify_password(
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::PasswordBusy)?;
-    tokio::task::spawn_blocking(move || {
+    // A malformed stored hash (corrupt import, manual edit) must pay the
+    // same Argon2 cost as a well-formed wrong password; falling through
+    // instantly would reveal account existence/corruption by timing.
+    // The dummy verification result is discarded: the dummy password is
+    // a fixed string in the source and must never authenticate anyone.
+    let malformed = PasswordHash::new(&stored).is_err();
+    let effective = if malformed {
+        state.dummy_password_hash.clone()
+    } else {
+        stored
+    };
+    let verified = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        PasswordHash::new(&stored).ok().is_some_and(|hash| {
+        PasswordHash::new(&effective).is_ok_and(|hash| {
             Argon2::default()
                 .verify_password(password.as_bytes(), &hash)
                 .is_ok()
         })
     })
     .await
-    .map_err(|e| ApiError::from(failure("password verification task", e)))
+    .map_err(|e| ApiError::from(failure("password verification task", e)))?;
+    Ok(verified && !malformed)
 }
 
 fn password_valid(password: &str) -> bool {
@@ -264,7 +278,11 @@ async fn login(
     }
     let email = normalize_email(&request.email);
     let email_length = email.encode_utf16().count();
+    // The character bound mirrors MySQL VARCHAR(320) semantics: UTF-16
+    // length alone can pass while the stored form exceeds 320 characters
+    // after Unicode lowercase expansion.
     if !(5..=320).contains(&email_length)
+        || email.chars().count() > 320
         || !email.contains('@')
         || email.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
     {
@@ -467,6 +485,16 @@ async fn reset_password(
         Ok(json) => json,
         Err(_) => return Ok((StatusCode::BAD_REQUEST, "Invalid JSON").into_response()),
     };
+    // Password validity first: checking the token first would confirm a
+    // candidate token's validity for free (distinct body, token not
+    // consumed) whenever the password is malformed.
+    if !password_valid(&request.password) {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            "Password should be from 2 to 24 characters long",
+        )
+            .into_response());
+    }
     let digest = hex::encode(Sha256::digest(request.reset_token.as_bytes()));
     let row = crate::db::query(
         &state.dialect,
@@ -479,13 +507,6 @@ async fn reset_password(
     .map_err(|e| failure("finding password reset", e))?;
     if row.is_none() {
         return Ok((StatusCode::BAD_REQUEST, INVALID_TOKEN).into_response());
-    }
-    if !password_valid(&request.password) {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            "Password should be from 2 to 24 characters long",
-        )
-            .into_response());
     }
     let hash = hash_password(&state, request.password).await?;
     let result = crate::db::query(

@@ -127,19 +127,37 @@ struct Window {
 }
 
 impl Window {
-    fn allow(&mut self, now: Instant, duration: Duration, limit: usize) -> Option<u64> {
+    /// Non-consuming check: would `allow` reject right now, and for how
+    /// long? Lets `RateLimiter::allow` peek at both windows before
+    /// consuming either, so a rejection at one layer never burns the
+    /// budget of the other.
+    fn exceeded(&self, now: Instant, duration: Duration, limit: usize) -> Option<u64> {
         let elapsed = now.duration_since(self.started);
-        if elapsed >= duration {
-            self.started = now;
-            self.count = 0;
-        } else if self.count >= limit {
+        if elapsed < duration && self.count >= limit {
             let remaining = duration - elapsed;
             return Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0));
+        }
+        None
+    }
+
+    fn allow(&mut self, now: Instant, duration: Duration, limit: usize) -> Option<u64> {
+        if let Some(wait) = self.exceeded(now, duration, limit) {
+            return Some(wait);
+        }
+        if now.duration_since(self.started) >= duration {
+            self.started = now;
+            self.count = 0;
         }
         self.count += 1;
         None
     }
 }
+
+/// Bound on tracked per-IP windows. Beyond it, fresh addresses degrade
+/// to global-only limiting instead of growing the map without bound
+/// (rotated IPv6 sources could otherwise pin one entry per address for
+/// the whole 10-minute Forgot/Reset window).
+const MAX_RATE_ENTRIES: usize = 100_000;
 
 #[derive(Clone)]
 struct RateLimiter(Arc<Mutex<RateData>>);
@@ -158,28 +176,49 @@ impl RateLimiter {
 
     fn allow(&self, ip: IpAddr, kind: Option<RateKind>, config: &config::Config) -> Option<u64> {
         let now = Instant::now();
-        let mut data = self.0.lock().expect("rate limiter mutex poisoned");
+        // A poisoned limiter must not take the whole API down: the
+        // guarded state is plain counters, safe to keep using.
+        let mut data = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if now.duration_since(data.cleaned) >= Duration::from_secs(60) {
             data.entries
                 .retain(|(_, kind), window| now.duration_since(window.started) < kind.window());
             data.cleaned = now;
         }
-        if let Some(kind) = kind {
-            let limit = match kind {
-                RateKind::Auth => config.auth_rate_limit,
-                RateKind::Forgot => config.forgot_rate_limit,
-                RateKind::Reset => config.reset_rate_limit,
-            };
+        let limit = kind.map(|kind| match kind {
+            RateKind::Auth => config.auth_rate_limit,
+            RateKind::Forgot => config.forgot_rate_limit,
+            RateKind::Reset => config.reset_rate_limit,
+        });
+        if let (Some(kind), Some(limit)) = (kind, limit)
+            && let Some(window) = data.entries.get(&(ip, kind))
+            && let Some(wait) = window.exceeded(now, kind.window(), limit)
+        {
+            return Some(wait);
+        }
+        if let Some(wait) = data
+            .global
+            .exceeded(now, Duration::from_secs(1), config.api_rate_limit)
+        {
+            return Some(wait);
+        }
+        if let (Some(kind), Some(limit)) = (kind, limit)
+            && (data.entries.contains_key(&(ip, kind)) || data.entries.len() < MAX_RATE_ENTRIES)
+        {
             let window = data.entries.entry((ip, kind)).or_insert(Window {
                 started: now,
                 count: 0,
             });
-            if let Some(wait) = window.allow(now, kind.window(), limit) {
-                return Some(wait);
-            }
+            debug_assert!(window.allow(now, kind.window(), limit).is_none());
         }
-        data.global
-            .allow(now, Duration::from_secs(1), config.api_rate_limit)
+        debug_assert!(
+            data.global
+                .allow(now, Duration::from_secs(1), config.api_rate_limit)
+                .is_none()
+        );
+        None
     }
 }
 
@@ -204,13 +243,15 @@ async fn limit_api(State(state): State<AppState>, request: Request, next: Next) 
     } else {
         None
     };
+    // Production serving always installs ConnectInfo; anything else
+    // (tests, embeddings) falls back to loopback instead of panicking
+    // per request — all such callers then share one bucket, fail-closed.
     let peer_ip = canonical_ip(
         request
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
-            .expect("connection information missing")
-            .0
-            .ip(),
+            .map(|info| info.0.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     );
     let ip = if state.config.trusted_proxy_ip == Some(peer_ip) {
         request
@@ -464,6 +505,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Healthcheck | Command::Help => unreachable!("handled above"),
     }
     let config = config::Config::from_env()?;
+    if matches!(config.mail, config::MailConfig::Console) {
+        tracing::warn!(
+            "MAIL_PROVIDER=console: password-reset links containing live tokens are written to the log; configure SMTP before production use"
+        );
+    }
     let mailer = auth::Mailer::new(&config.mail)?;
     let address = SocketAddr::new(config.bind_address, config.port);
     let (pool, dialect) = db::connect().await?;
@@ -484,10 +530,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(auth::routes())
         .merge(sync::routes())
         .route("/healthz", get(healthz))
+        .route("/deeplink/reset-password", get(reset_deeplink))
         .route_layer(middleware::from_fn_with_state(state.clone(), limit_api));
     let routes = Router::new()
         .route("/", get(|| async { "Alive" }))
-        .route("/deeplink/reset-password", get(reset_deeplink))
         .merge(api)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state);

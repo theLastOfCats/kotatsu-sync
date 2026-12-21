@@ -475,7 +475,9 @@ fn wins_favourite(new_changed: i64, new_deleted: i64, old_changed: i64, old_dele
     match (new_deleted, old_deleted) {
         (0, 0) => true,
         (0, _) | (_, 0) => wins(new_changed, new_deleted, old_changed, old_deleted),
-        (new, old) => new >= old,
+        // Equal deletions: the changed clock still decides, so a stale
+        // tombstone cannot regress created_at/sort_key (mirrors wins).
+        (new, old) => new > old || (new == old && new_changed >= old_changed),
     }
 }
 
@@ -488,6 +490,8 @@ pub async fn history(
     if let Some(request) = request
         && request.history.iter().any(|row| {
             row.manga_id != row.manga.id
+                || row.manga_id < 0
+                || row.data.page < 0
                 || i16::try_from(row.data.page).is_err()
                 || !row.data.scroll.is_finite()
                 || !row.data.percent.is_finite()
@@ -575,11 +579,14 @@ pub async fn favourites(
     if let Some(request) = request
         && (request.favourites.iter().any(|row| {
             row.manga_id != row.manga.id
+                || row.manga_id < 0
+                || row.category_id < 0
                 || !row.manga.rating.is_finite()
                 || row.data.created_at < 0
                 || row.data.deleted_at < 0
         }) || request.categories.iter().any(|category| {
-            category.order.chars().count() > 16
+            category.id < 0
+                || category.order.chars().count() > 16
                 || category.created_at < 0
                 || category.deleted_at < 0
         }))
@@ -1040,6 +1047,28 @@ mod tests {
         let user = insert_user(&pool, "a@example.com").await;
         let mut bad = row(card(1, "One"), 1, 100, 0);
         bad.data.scroll = f32::INFINITY;
+        let result = history(&pool, "sqlite", user, Some(&package(vec![bad]))).await;
+        assert!(matches!(result, Err(Error::Invalid)));
+    }
+
+    #[test]
+    fn wins_favourite_equal_deletion_keeps_newer_clock() {
+        // Stored tombstone (created_at=1000, deleted_at=500); a stale
+        // device replays the same deletion with an older clock. The
+        // deletion must not be weakened and the stale fields must not land.
+        assert!(!wins_favourite(100, 500, 1000, 500));
+        assert!(wins_favourite(1000, 500, 100, 500));
+        assert!(wins_favourite(100, 600, 1000, 500));
+        assert!(!wins_favourite(1000, 400, 100, 500));
+    }
+
+    #[tokio::test]
+    async fn negative_manga_id_is_invalid() {
+        let pool = test_pool().await;
+        let user = insert_user(&pool, "a@example.com").await;
+        let mut bad = row(card(1, "One"), 1, 100, 0);
+        bad.manga_id = -5;
+        bad.manga.id = -5;
         let result = history(&pool, "sqlite", user, Some(&package(vec![bad]))).await;
         assert!(matches!(result, Err(Error::Invalid)));
     }
