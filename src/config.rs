@@ -72,11 +72,11 @@ impl Config {
             Err(_) => return Err(invalid("invalid BIND_ADDRESS")),
         };
         let trusted_proxy_ip = match get("TRUSTED_PROXY_IP") {
-            Ok(value) => Some(
+            Ok(value) => Some(crate::canonical_ip(
                 value
                     .parse()
                     .map_err(|_| invalid("invalid TRUSTED_PROXY_IP"))?,
-            ),
+            )),
             Err(env::VarError::NotPresent) => None,
             Err(_) => return Err(invalid("invalid TRUSTED_PROXY_IP")),
         };

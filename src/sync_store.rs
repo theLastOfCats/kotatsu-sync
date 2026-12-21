@@ -56,8 +56,10 @@ fn mysql(dialect: &str) -> bool {
 
 pub async fn migrate(pool: &AnyPool, dialect: &str) -> Result<(), sqlx::Error> {
     // SQLx Any treats MySQL TEXT as bytes; bounded DTO documents fit in VARCHAR.
+    // utf8mb4 is pinned explicitly: a latin1 server default would reject or
+    // mangle non-Latin titles, unlike the SQLite/Postgres TEXT columns.
     let text = if mysql(dialect) {
-        "VARCHAR(10000)"
+        "VARCHAR(10000) CHARACTER SET utf8mb4"
     } else {
         "TEXT"
     };
@@ -454,6 +456,14 @@ fn patch_snapshot<T, K: Ord, V>(
 // updated_at did not change; on equal event times a tombstone wins, and
 // a later reading can restore the row.
 fn wins(new_changed: i64, new_deleted: i64, old_changed: i64, old_deleted: i64) -> bool {
+    // Two tombstones: never move the deletion backwards, mirroring
+    // wins_favourite. Without this guard a skewed-clock upload whose
+    // updated_at dominates could regress deleted_at (e.g. stored
+    // deleted_at=500 replaced by deleted_at=300 at equal event time).
+    if new_deleted != 0 && old_deleted != 0 {
+        return new_deleted > old_deleted
+            || (new_deleted == old_deleted && new_changed >= old_changed);
+    }
     let new_time = new_changed.max(new_deleted);
     let old_time = old_changed.max(old_deleted);
     new_time > old_time || (new_time == old_time && (new_deleted != 0 || old_deleted == 0))
@@ -482,6 +492,9 @@ pub async fn history(
                 || !row.data.scroll.is_finite()
                 || !row.data.percent.is_finite()
                 || !row.manga.rating.is_finite()
+                || row.data.created_at < 0
+                || row.data.updated_at < 0
+                || row.data.deleted_at < 0
         })
     {
         return Err(Error::Invalid);
@@ -560,14 +573,16 @@ pub async fn favourites(
     request: Option<&FavouritesPackage>,
 ) -> Result<FavouritesPackage, Error> {
     if let Some(request) = request
-        && (request
-            .favourites
-            .iter()
-            .any(|row| row.manga_id != row.manga.id || !row.manga.rating.is_finite())
-            || request
-                .categories
-                .iter()
-                .any(|category| category.order.chars().count() > 16))
+        && (request.favourites.iter().any(|row| {
+            row.manga_id != row.manga.id
+                || !row.manga.rating.is_finite()
+                || row.data.created_at < 0
+                || row.data.deleted_at < 0
+        }) || request.categories.iter().any(|category| {
+            category.order.chars().count() > 16
+                || category.created_at < 0
+                || category.deleted_at < 0
+        }))
     {
         return Err(Error::Invalid);
     }
@@ -1025,6 +1040,31 @@ mod tests {
         let user = insert_user(&pool, "a@example.com").await;
         let mut bad = row(card(1, "One"), 1, 100, 0);
         bad.data.scroll = f32::INFINITY;
+        let result = history(&pool, "sqlite", user, Some(&package(vec![bad]))).await;
+        assert!(matches!(result, Err(Error::Invalid)));
+    }
+
+    #[test]
+    fn wins_never_moves_tombstone_deletion_backwards() {
+        // Stored tombstone deleted_at=500; skewed-clock upload has
+        // updated_at=500 but an older deletion at 300. Event times tie,
+        // so the pre-guard logic let the older deletion replace it.
+        assert!(!wins(500, 300, 100, 500));
+        assert!(wins(100, 600, 500, 300));
+        assert!(wins(500, 500, 100, 500));
+        assert!(!wins(100, 500, 500, 500));
+        // Live-vs-tombstone arbitration is unchanged.
+        assert!(wins(600, 0, 100, 500));
+        assert!(!wins(100, 0, 100, 500));
+        assert!(wins(100, 500, 100, 0));
+    }
+
+    #[tokio::test]
+    async fn negative_tombstone_clock_is_invalid() {
+        let pool = test_pool().await;
+        let user = insert_user(&pool, "a@example.com").await;
+        let mut bad = row(card(1, "One"), 1, 100, -1);
+        bad.data.deleted_at = -1;
         let result = history(&pool, "sqlite", user, Some(&package(vec![bad]))).await;
         assert!(matches!(result, Err(Error::Invalid)));
     }

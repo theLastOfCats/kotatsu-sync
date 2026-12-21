@@ -5,7 +5,7 @@ use argon2::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
     http::{
         HeaderMap, StatusCode,
         header::{AUTHORIZATION, RETRY_AFTER},
@@ -251,13 +251,23 @@ fn password_valid(password: &str) -> bool {
     (2..=24).contains(&password.encode_utf16().count())
 }
 
-async fn login(State(state): State<AppState>, Json(request): Json<LoginRequest>) -> ApiResult {
+async fn login(
+    State(state): State<AppState>,
+    request: Result<Json<LoginRequest>, JsonRejection>,
+) -> ApiResult {
+    let Json(request) = match request {
+        Ok(json) => json,
+        Err(_) => return Ok((StatusCode::BAD_REQUEST, "Invalid JSON").into_response()),
+    };
     if !password_valid(&request.password) {
         return Ok((StatusCode::BAD_REQUEST, "400: java.lang.IllegalArgumentException: Password should be from 2 to 24 characters long").into_response());
     }
     let email = normalize_email(&request.email);
     let email_length = email.encode_utf16().count();
-    if !(5..=320).contains(&email_length) || !email.contains('@') {
+    if !(5..=320).contains(&email_length)
+        || !email.contains('@')
+        || email.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+    {
         return Ok((
             StatusCode::BAD_REQUEST,
             "400: java.lang.IllegalArgumentException: Invalid email address",
@@ -388,8 +398,12 @@ async fn me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
 
 async fn forgot_password(
     State(state): State<AppState>,
-    Json(request): Json<ForgotRequest>,
+    request: Result<Json<ForgotRequest>, JsonRejection>,
 ) -> ApiResult {
+    let Json(request) = match request {
+        Ok(json) => json,
+        Err(_) => return Ok((StatusCode::BAD_REQUEST, "Invalid JSON").into_response()),
+    };
     let mut bytes = [0_u8; 32];
     SysRng
         .try_fill_bytes(&mut bytes)
@@ -400,7 +414,7 @@ async fn forgot_password(
     let now = now();
     let result = crate::db::query(
         &state.dialect,
-        "UPDATE users SET reset_hash = ?, reset_expires_at = ? WHERE email = ? AND (reset_hash IS NULL OR reset_expires_at IS NULL OR reset_expires_at < ?)",
+        "UPDATE users SET reset_hash = ?, reset_expires_at = ? WHERE email = ? AND (reset_hash IS NULL OR reset_expires_at IS NULL OR reset_expires_at <= ?)",
     )
         .bind(&digest).bind(now + 900).bind(&email).bind(now).execute(&state.pool).await
         .map_err(|e| failure("creating password reset", e))?;
@@ -438,8 +452,12 @@ async fn forgot_password(
 
 async fn reset_password(
     State(state): State<AppState>,
-    Json(request): Json<ResetRequest>,
+    request: Result<Json<ResetRequest>, JsonRejection>,
 ) -> ApiResult {
+    let Json(request) = match request {
+        Ok(json) => json,
+        Err(_) => return Ok((StatusCode::BAD_REQUEST, "Invalid JSON").into_response()),
+    };
     let digest = hex::encode(Sha256::digest(request.reset_token.as_bytes()));
     let row = crate::db::query(
         &state.dialect,
@@ -481,7 +499,7 @@ pub fn routes() -> Router<AppState> {
         .route("/me", get(me))
         .route("/forgot-password", post(forgot_password))
         .route("/reset-password", post(reset_password))
-        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(DefaultBodyLimit::max(8 * 1024))
 }
 
 #[cfg(test)]
@@ -536,13 +554,26 @@ mod tests {
         result_status(
             login(
                 State(state.clone()),
-                Json(LoginRequest {
+                Ok(Json(LoginRequest {
                     email: email.into(),
                     password: password.into(),
-                }),
+                })),
             )
             .await,
         )
+    }
+
+    #[tokio::test]
+    async fn login_rejects_control_characters_in_email() {
+        let state = test_state(true).await;
+        assert_eq!(
+            login_status(&state, "a\r\nBcc: x@y.z@example.com", "pw").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            login_status(&state, "a\u{0}@example.com", "pw").await,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
@@ -614,10 +645,10 @@ mod tests {
                 result_status(
                     reset_password(
                         State(state),
-                        Json(ResetRequest {
+                        Ok(Json(ResetRequest {
                             reset_token: token,
                             password,
-                        }),
+                        })),
                     )
                     .await,
                 )
@@ -651,9 +682,9 @@ mod tests {
         let status = result_status(
             forgot_password(
                 State(state.clone()),
-                Json(ForgotRequest {
+                Ok(Json(ForgotRequest {
                     email: "USER@example.com".into(),
-                }),
+                })),
             )
             .await,
         );
@@ -669,9 +700,9 @@ mod tests {
         let missing_status = result_status(
             forgot_password(
                 State(state.clone()),
-                Json(ForgotRequest {
+                Ok(Json(ForgotRequest {
                     email: "nobody@example.com".into(),
-                }),
+                })),
             )
             .await,
         );

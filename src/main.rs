@@ -483,10 +483,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api = Router::new()
         .merge(auth::routes())
         .merge(sync::routes())
+        .route("/healthz", get(healthz))
         .route_layer(middleware::from_fn_with_state(state.clone(), limit_api));
     let routes = Router::new()
         .route("/", get(|| async { "Alive" }))
-        .route("/healthz", get(healthz))
         .route("/deeplink/reset-password", get(reset_deeplink))
         .merge(api)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
