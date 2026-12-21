@@ -9,16 +9,16 @@ printf 'JWT_SECRET=%s\nBASE_URL=https://sync.example.org\n' "$(openssl rand -hex
 chmod 600 .env
 docker run -d --name kotatsu-sync --restart unless-stopped \
   --env-file .env -p 127.0.0.1:8080:8080 \
-  -v kotatsu-sync-data:/data ghcr.io/thelastofcats/kotatsu-sync:v1.1.0
+  -v kotatsu-sync-data:/data ghcr.io/thelastofcats/kotatsu-sync:v1.1.1
 curl -fsS http://127.0.0.1:8080/ # Alive
 curl -fsS http://127.0.0.1:8080/healthz # ok (also checks the database)
 ```
 
-GitHub Actions builds `linux/amd64` and `linux/arm64` images. On `master` it publishes `ghcr.io/thelastofcats/kotatsu-sync:latest` (also tagged `master`); a Git tag such as `v1.1.0` publishes the matching image tag. Published images also get a `sha-<commit>` tag and build provenance. To build locally instead, run `docker build -t kotatsu-sync:local .` and use that image in `docker run`.
+GitHub Actions builds `linux/amd64` and `linux/arm64` images. On `master` it publishes `ghcr.io/thelastofcats/kotatsu-sync:latest` (also tagged `master`); a Git tag such as `v1.1.1` publishes the matching image tag. Published images also get a `sha-<commit>` tag and build provenance. To build locally instead, run `docker build -t kotatsu-sync:local .` and use that image in `docker run`.
 
 Put it behind an HTTPS reverse proxy. `BASE_URL` is the public origin used in password-reset links and must be an `http://` or `https://` URL. Keep the signing secret (`JWT_SECRET`, at least 32 bytes) and database volume across releases; back up SQLite with its online backup API (or `sqlite3 .backup`), not by copying just the main file while the server is running. An existing bind-mounted directory must be writable by container UID/GID `65532`. The container image runs a Docker `HEALTHCHECK` against `/healthz`.
 
-For a native build, use Rust 1.100 or newer, a C toolchain, and CMake: `cargo build --locked --release`. Native runs bind `127.0.0.1` by default; the container binds `0.0.0.0`. Set `PORT` to override `8080` and `DATABASE_PATH` to set the SQLite path. `DATABASE_DIALECT=mysql` uses `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME`, `DATABASE_USER`, and `DATABASE_PASSWORD` instead. `DATABASE_DIALECT=postgres` uses the same connection variables with default port `5432`, or a complete `DATABASE_URL` (`postgres://user:password@host:5432/db`) instead. If `DATABASE_DIALECT` is unset, it is inferred from `DATABASE_URL`; `postgresql` is accepted as an alias for `postgres`.
+For a native build, use Rust 1.100 or newer, a C toolchain, and CMake: `cargo build --locked --release`. Native runs bind `127.0.0.1` by default; the container binds `0.0.0.0`. Set `PORT` to override `8080` and `DATABASE_PATH` to set the SQLite path. `DATABASE_DIALECT=mysql` uses `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME`, `DATABASE_USER`, and `DATABASE_PASSWORD` instead. `DATABASE_DIALECT=postgres` uses the same connection variables with default port `5432`, or a complete `DATABASE_URL` (`postgres://user:password@host:5432/db`) instead. If `DATABASE_DIALECT` is unset, it is inferred from `DATABASE_URL`; `postgresql` is accepted as an alias for `postgres`. `DATABASE_SSL_MODE` applies to the `DATABASE_*` path only (`require`/`verify-ca`/`verify-full` for Postgres, `required`/`verify-ca`/`verify-identity` for MySQL) and enforces TLS instead of sqlx's opportunistic default, which may fall back to plaintext against a remote host; with `DATABASE_URL`, pin `sslmode`/`ssl-mode` in the URL instead.
 
 ### Moving between databases
 
@@ -49,8 +49,8 @@ The service is distributed under the [GNU GPL v3](LICENSE).
 Verify release provenance with the GitHub CLI:
 
 ```sh
-gh attestation verify oci://ghcr.io/thelastofcats/kotatsu-sync:v1.1.0 \
-  --repo theLastOfCats/kotatsu-sync --source-ref refs/tags/v1.1.0
+gh attestation verify oci://ghcr.io/thelastofcats/kotatsu-sync:v1.1.1 \
+  --repo theLastOfCats/kotatsu-sync --source-ref refs/tags/v1.1.1
 gh attestation verify ./kotatsu-sync-linux-amd64 \
   --repo theLastOfCats/kotatsu-sync --signer-workflow theLastOfCats/kotatsu-sync/.github/workflows/image.yml
 ```
