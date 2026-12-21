@@ -72,7 +72,7 @@ jobs:
     name: Verify (fmt, clippy, test)
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    container: mirror.gcr.io/library/rust:1.100.0-trixie
+    container: mirror.gcr.io/library/rust:1.100.1-trixie
     permissions:
       contents: read
     services:
