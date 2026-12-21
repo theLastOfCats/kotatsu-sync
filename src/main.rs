@@ -211,13 +211,16 @@ impl RateLimiter {
                 started: now,
                 count: 0,
             });
-            debug_assert!(window.allow(now, kind.window(), limit).is_none());
+            let consumed = window.allow(now, kind.window(), limit);
+            debug_assert!(consumed.is_none(), "per-IP window was peeked clean");
         }
-        debug_assert!(
-            data.global
-                .allow(now, Duration::from_secs(1), config.api_rate_limit)
-                .is_none()
-        );
+        // NOTE: allow() must run unconditionally — never call it inside
+        // debug_assert!, whose argument vanishes in release builds and
+        // would silently disable limiting in production.
+        let consumed = data
+            .global
+            .allow(now, Duration::from_secs(1), config.api_rate_limit);
+        debug_assert!(consumed.is_none(), "global window was peeked clean");
         None
     }
 }
