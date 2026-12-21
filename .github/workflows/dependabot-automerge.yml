@@ -1,0 +1,42 @@
+name: Dependabot automerge
+
+# pull_request_target runs the workflow file from the base branch with a
+# write token, so this workflow must never check out or execute PR code.
+# It only reads Dependabot metadata and drives gh against the PR URL.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  automerge:
+    name: Approve and auto-merge Dependabot patch/minor PRs
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - id: metadata
+        uses: dependabot/fetch-metadata@21025c705c08248db411dc16f3619e6b5f9ea21a # v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - if: steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.update-type == 'version-update:semver-minor'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          gh pr review --approve "$PR_URL"
+          # Master has no branch protection, so nothing else waits for CI:
+          # poll until every check completed successfully before merging.
+          for attempt in $(seq 1 80); do
+            state=$(gh pr view "$PR_URL" --json statusCheckRollup --jq '[.statusCheckRollup[] | (.conclusion // .state // .status)] | if length == 0 then "none" elif all(. == "SUCCESS" or . == "SKIPPED" or . == "success" or . == "skipped") then "pass" elif any(. == "FAILURE" or . == "TIMED_OUT" or . == "CANCELLED" or . == "failure" or . == "error") then "fail" else "pending" end')
+            case "$state" in
+              pass) break ;;
+              fail) echo "PR checks failed; not merging"; exit 1 ;;
+              *) sleep 15 ;;
+            esac
+            if [ "$attempt" = 80 ]; then echo "timed out waiting for PR checks"; exit 1; fi
+          done
+          gh pr merge --auto --squash "$PR_URL"
