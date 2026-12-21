@@ -50,7 +50,12 @@ pub(crate) async fn insert_rows(
                 query = bind_param(query, param);
             }
         }
-        query.execute(&mut **tx).await?;
+        query
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| -> Box<dyn std::error::Error> {
+                format!("inserting {} rows into {table}: {error}", chunk.len()).into()
+            })?;
     }
     Ok(())
 }
@@ -122,14 +127,26 @@ fn normalized_path(path: &Path) -> PathBuf {
 
 fn same_sqlite_file(source: &str, target: &str) -> bool {
     match (sqlite_file(source), sqlite_file(target)) {
-        (Some(source), Some(target)) => normalized_path(&source) == normalized_path(&target),
+        (Some(source), Some(target)) => {
+            if normalized_path(&source) == normalized_path(&target) {
+                return true;
+            }
+            // Hardlink aliases: two names, one inode.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let (Ok(a), Ok(b)) = (std::fs::metadata(&source), std::fs::metadata(&target)) {
+                    return a.dev() == b.dev() && a.ino() == b.ino();
+                }
+            }
+            false
+        }
         _ => false,
     }
 }
 
 pub(crate) async fn prepare_target<'a>(
     dst: &'a AnyPool,
-    _dialect: &str,
     replace: bool,
 ) -> Result<Transaction<'a, Any>> {
     let mut tx = dst.begin().await?;
@@ -187,7 +204,10 @@ pub(crate) async fn reset_user_sequence(
 }
 
 pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
-    if source == target || same_sqlite_file(source, target) {
+    if source == target
+        || same_sqlite_file(source, target)
+        || crate::db::same_network_database(source, target)
+    {
         return Err("source and target database URLs must differ".into());
     }
     let (src, src_dialect) = crate::db::connect_url(source, false).await?;
@@ -235,7 +255,7 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     crate::db::migrate(&dst, &dst_dialect).await?;
     crate::sync::migrate(&dst, &dst_dialect).await?;
 
-    let mut tx = prepare_target(&dst, &dst_dialect, replace).await?;
+    let mut tx = prepare_target(&dst, replace).await?;
 
     let users_rows = sqlx::query(
         "SELECT id, email, password_hash, reset_hash, reset_expires_at, token_version FROM users ORDER BY id",

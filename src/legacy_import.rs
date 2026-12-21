@@ -1,23 +1,12 @@
 use std::collections::HashMap;
 
 use sqlx::{Connection, Row};
-use url::Url;
 
 use crate::db_migrate::{Param, Result, insert_rows, prepare_target, reset_user_sequence};
 use crate::sync::model::{Category, FavouriteData, HistoryData, Manga, Tag};
 
 fn same_mysql_database(source: &str, target: &str) -> bool {
-    if source == target {
-        return true;
-    }
-    let (Ok(source), Ok(target)) = (Url::parse(source), Url::parse(target)) else {
-        return false;
-    };
-    source.scheme() == "mysql"
-        && target.scheme() == "mysql"
-        && source.host_str() == target.host_str()
-        && source.port().unwrap_or(3306) == target.port().unwrap_or(3306)
-        && source.path().trim_end_matches('/') == target.path().trim_end_matches('/')
+    source == target || crate::db::same_network_database(source, target)
 }
 
 fn mysql_bool(value: Option<i64>) -> bool {
@@ -52,7 +41,7 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     let (dst, dst_dialect) = crate::db::connect_url(target, true).await?;
     crate::db::migrate(&dst, &dst_dialect).await?;
     crate::sync::migrate(&dst, &dst_dialect).await?;
-    let mut tx = prepare_target(&dst, &dst_dialect, replace).await?;
+    let mut tx = prepare_target(&dst, replace).await?;
 
     let mut src_conn = src.acquire().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -71,6 +60,7 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     let mut normalized_emails: HashMap<String, i64> = HashMap::new();
     let mut legacy_passwords = 0usize;
     let mut dropped_nicknames = 0usize;
+    let mut altered_by_stored = 0usize;
     for row in user_rows {
         let id: i64 = row.try_get("id")?;
         let email: String = row.try_get("email")?;
@@ -169,11 +159,14 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
             author,
             source: row.try_get("source")?,
             nsfw: mysql_bool(nsfw),
+        };
+        let stored = manga.clone().stored();
+        if stored != manga {
+            altered_by_stored += 1;
         }
-        .stored();
         manga_docs.push(vec![
             Param::I64(id),
-            Param::Text(serde_json::to_string(&manga)?),
+            Param::Text(serde_json::to_string(&stored)?),
         ]);
     }
     insert_rows(
@@ -203,11 +196,14 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
             key: row.try_get("key")?,
             source: row.try_get("source")?,
             pinned: mysql_bool(pinned),
+        };
+        let stored = tag.clone().stored();
+        if stored != tag {
+            altered_by_stored += 1;
         }
-        .stored();
         tag_docs.push(vec![
             Param::I64(id),
-            Param::Text(serde_json::to_string(&tag)?),
+            Param::Text(serde_json::to_string(&stored)?),
         ]);
     }
     insert_rows(
@@ -320,12 +316,15 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
             order: row.try_get("order")?,
             deleted_at: deleted_at.unwrap_or(0),
             show_in_lib: mysql_bool(show_in_lib),
+        };
+        let stored = category.clone().stored();
+        if stored != category {
+            altered_by_stored += 1;
         }
-        .stored();
         categories.push(vec![
             Param::I64(user_id),
             Param::I64(id),
-            Param::Text(serde_json::to_string(&category)?),
+            Param::Text(serde_json::to_string(&stored)?),
         ]);
     }
     insert_rows(
@@ -390,6 +389,11 @@ pub async fn run(source: &str, target: &str, replace: bool) -> Result<()> {
     if dropped_nicknames > 0 {
         println!(
             "warning: {dropped_nicknames} user nicknames were not migrated (the new schema does not store nicknames)"
+        );
+    }
+    if altered_by_stored > 0 {
+        println!(
+            "warning: {altered_by_stored} legacy records were truncated to server storage limits or had unknown manga states dropped"
         );
     }
     println!(
